@@ -48,6 +48,21 @@ type OffsetStore interface {
 	Save(ctx context.Context, gen Generation, offsets map[TopicPartition]int64) error
 }
 
+// SASL authenticates one connection. kago calls Begin once per connection
+// (and again on every KIP-368 re-authentication).
+type SASL interface {
+	Mechanism() string // "PLAIN", "SCRAM-SHA-512", ...
+	Begin(ctx context.Context) (SASLSession, error)
+}
+
+// SASLSession is one authentication exchange.
+type SASLSession interface {
+	// Step takes the server's challenge (nil at first) and returns the next
+	// token. done reports that the exchange is complete on the client side; a
+	// non-nil token returned with done is still sent.
+	Step(challenge []byte) (token []byte, done bool, err error)
+}
+
 // State is the consumer's overall health.
 type State int
 

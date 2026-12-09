@@ -1,11 +1,14 @@
 // Package conn is one pipelined, full-duplex Kafka connection: one writer
 // goroutine, one reader goroutine and a FIFO of in-flight calls matched by
-// correlation ID.
+// correlation ID. Dial runs the handshake in the design's order: TLS (when
+// configured), ApiVersions, then SASL (when configured), and re-authenticates
+// between requests before a KIP-368 session lifetime runs out.
 package conn
 
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/volnyx/kago/internal/kt"
 	"github.com/volnyx/kago/internal/wire"
 )
 
@@ -39,7 +43,12 @@ type Options struct {
 	MaxResponseSize int32         // default 128 MiB
 	RequestTimeout  time.Duration // default 30 s
 	Dial            DialFunc      // default net.Dialer with 15 s keepalive
-	SkipHandshake   bool          // tests only
+	TLS             *tls.Config   // nil = plaintext; applied on top of Dial
+	SASL            kt.SASL       // nil = no authentication
+	// ReauthFraction is the share of a KIP-368 session lifetime after which
+	// the connection re-authenticates (default 0.85).
+	ReauthFraction float64
+	SkipHandshake  bool // tests only
 }
 
 const (
@@ -61,6 +70,9 @@ func (o *Options) defaults() {
 	if o.Dial == nil {
 		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}
 		o.Dial = d.DialContext
+	}
+	if o.ReauthFraction <= 0 || o.ReauthFraction >= 1 {
+		o.ReauthFraction = 0.85
 	}
 }
 
@@ -89,6 +101,14 @@ type Conn struct {
 	queue []*call // in-flight FIFO, in write order
 
 	nextID atomic.Int32
+
+	// gate lets requests share the connection (read lock) and makes a
+	// re-authentication exclusive (write lock), so no request is in flight
+	// while the SASL exchange runs.
+	gate     sync.RWMutex
+	reauthAt atomic.Int64 // unix nanos; 0 = no session lifetime
+	reauths  atomic.Int64
+
 	closed chan struct{}
 	once   sync.Once
 	err    error
@@ -97,13 +117,19 @@ type Conn struct {
 
 var framePool = sync.Pool{New: func() any { b := make([]byte, 0, 4096); return &b }}
 
-// Dial opens a connection and, unless SkipHandshake, checks every pinned API
-// version against the broker's ApiVersions response.
+// Dial opens a connection and, unless SkipHandshake, runs the handshake: TLS
+// when configured, ApiVersions (every pinned version must be supported), then
+// SASL when configured.
 func Dial(ctx context.Context, addr string, opts Options) (*Conn, error) {
 	opts.defaults()
 	nc, err := opts.Dial(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("%w: dial %s: %v", ErrConnClosed, addr, err)
+		return nil, fmt.Errorf("%w: dial %s: %w", ErrConnClosed, addr, err)
+	}
+	if opts.TLS != nil {
+		if nc, err = clientTLS(ctx, nc, addr, opts); err != nil {
+			return nil, err
+		}
 	}
 	c := New(nc, addr, opts)
 	if !opts.SkipHandshake {
@@ -132,9 +158,34 @@ func New(nc net.Conn, addr string, opts Options) *Conn {
 	return c
 }
 
+// clientTLS wraps nc in TLS. The expected server name is the host of the
+// address being dialled, set per broker on every dial: broker addresses come
+// from metadata, so one name for the whole cluster would fail certificate
+// checks on every broker but the seed. An explicit ServerName is kept.
+func clientTLS(ctx context.Context, nc net.Conn, addr string, opts Options) (net.Conn, error) {
+	cfg := opts.TLS.Clone()
+	if cfg.ServerName == "" {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			host = addr
+		}
+		cfg.ServerName = host
+	}
+	tc := tls.Client(nc, cfg)
+	hctx, cancel := context.WithTimeout(ctx, opts.RequestTimeout)
+	defer cancel()
+	if err := tc.HandshakeContext(hctx); err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("%w: TLS handshake with %s: %w", ErrConnClosed, addr, err)
+	}
+	return tc, nil
+}
+
+func isSASLKey(k int16) bool { return k == wire.KeySaslHandshake || k == wire.KeySaslAuth }
+
 func (c *Conn) handshake(ctx context.Context) error {
 	var resp wire.ApiVersionsResponse
-	if err := c.Do(ctx, &wire.ApiVersionsRequest{}, &resp); err != nil {
+	if err := c.do(ctx, &wire.ApiVersionsRequest{}, &resp, 0); err != nil {
 		return err
 	}
 	if resp.ErrorCode != wire.None {
@@ -145,12 +196,122 @@ func (c *Conn) handshake(ctx context.Context) error {
 		have[a.Key] = a
 	}
 	for key, v := range wire.Pins {
+		if isSASLKey(key) && c.opts.SASL == nil {
+			continue // only needed when SASL is configured
+		}
 		r, ok := have[key]
 		if !ok || v < r.Min || v > r.Max {
 			return wire.Fatal(wire.UnsupportedVersion, "ApiVersions",
 				fmt.Sprintf("broker %s supports %s v%d-v%d, kago needs v%d", c.addr, wire.APIName(key), r.Min, r.Max, v))
 		}
 	}
+	if c.opts.SASL != nil {
+		return c.authenticate(ctx)
+	}
+	return nil
+}
+
+// authenticate runs one SASL exchange: SaslHandshake names the mechanism, then
+// SaslAuthenticate rounds carry the mechanism's tokens. Any failure is fatal
+// (SASL_AUTHENTICATION_FAILED or UNSUPPORTED_SASL_MECHANISM): retrying with
+// the same credentials cannot succeed.
+func (c *Conn) authenticate(ctx context.Context) error {
+	mech := c.opts.SASL.Mechanism()
+	sess, err := c.opts.SASL.Begin(ctx)
+	if err != nil {
+		return wire.Fatal(wire.SaslAuthenticationFailed, "SASL "+mech, err.Error())
+	}
+	var hs wire.SaslHandshakeResponse
+	if err := c.do(ctx, &wire.SaslHandshakeRequest{Mechanism: mech}, &hs, 0); err != nil {
+		return err
+	}
+	if hs.ErrorCode != wire.None {
+		return wire.Fatal(hs.ErrorCode, "SaslHandshake", fmt.Sprintf("broker %s enables %v, kago asked for %s", c.addr, hs.Mechanisms, mech))
+	}
+	var challenge []byte
+	var lifetime int64
+	for round := 0; ; round++ {
+		if round > 16 {
+			return wire.Fatal(wire.IllegalSaslState, "SASL "+mech, "exchange did not finish")
+		}
+		tok, done, err := sess.Step(challenge)
+		if err != nil {
+			return wire.Fatal(wire.SaslAuthenticationFailed, "SASL "+mech, err.Error())
+		}
+		if done && tok == nil {
+			break
+		}
+		var ar wire.SaslAuthenticateResponse
+		if err := c.do(ctx, &wire.SaslAuthenticateRequest{AuthBytes: tok}, &ar, 0); err != nil {
+			return err
+		}
+		if ar.ErrorCode != wire.None {
+			msg := c.addr
+			if ar.ErrorMessage != nil {
+				msg = *ar.ErrorMessage
+			}
+			return wire.Fatal(ar.ErrorCode, "SaslAuthenticate", msg)
+		}
+		challenge, lifetime = ar.AuthBytes, ar.SessionLifetimeMs
+		if done {
+			break
+		}
+	}
+	if lifetime > 0 {
+		d := time.Duration(float64(time.Duration(lifetime)*time.Millisecond) * c.opts.ReauthFraction)
+		c.reauthAt.Store(time.Now().Add(d).UnixNano())
+	} else {
+		c.reauthAt.Store(0)
+	}
+	return nil
+}
+
+func (c *Conn) reauthDue() bool {
+	at := c.reauthAt.Load()
+	return at != 0 && time.Now().UnixNano() >= at
+}
+
+// Reauths reports how many KIP-368 re-authentications this connection ran.
+func (c *Conn) Reauths() int64 { return c.reauths.Load() }
+
+// reauth re-runs the SASL exchange with no request in flight. A failure closes
+// the connection like any other I/O error; an authentication failure is also
+// returned as fatal.
+func (c *Conn) reauth(ctx context.Context) error {
+	c.gate.Lock()
+	defer c.gate.Unlock()
+	if !c.reauthDue() {
+		return nil // another caller already did it
+	}
+	// Wait for every in-flight request to finish by holding all slots.
+	held := 0
+	release := func() {
+		for ; held > 0; held-- {
+			<-c.sem
+		}
+	}
+	for held < c.opts.MaxInFlight {
+		select {
+		case c.sem <- struct{}{}:
+			held++
+		case <-c.closed:
+			release()
+			return c.err
+		case <-ctx.Done():
+			release()
+			return ctx.Err()
+		}
+	}
+	release()
+	// The exchange must finish even if this caller gives up, or the stream
+	// would be left mid-authentication.
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.opts.RequestTimeout)
+	defer cancel()
+	if err := c.authenticate(actx); err != nil {
+		c.fail(fmt.Errorf("%w: re-authentication with %s failed: %v", ErrConnClosed, c.addr, err))
+		return err
+	}
+	c.reauths.Add(1)
 	return nil
 }
 
@@ -203,8 +364,25 @@ func (c *Conn) Do(ctx context.Context, req wire.Request, resp wire.Message) erro
 
 // DoTimeout is Do with extra time added to the request timeout (FetchMaxWait
 // for fetches, the rebalance timeout for JoinGroup). Cancelling ctx releases
-// the caller at once; the response is still read and then dropped.
+// the caller at once; the response is still read and then dropped. When the
+// SASL session is due for renewal, the re-authentication runs first.
 func (c *Conn) DoTimeout(ctx context.Context, req wire.Request, resp wire.Message, extra time.Duration) error {
+	if err := c.Err(); err != nil {
+		return err
+	}
+	if c.reauthDue() {
+		if err := c.reauth(ctx); err != nil {
+			return err
+		}
+	}
+	c.gate.RLock()
+	defer c.gate.RUnlock()
+	return c.do(ctx, req, resp, extra)
+}
+
+// do sends one request without the re-authentication gate (the handshake and
+// the re-authentication itself use it).
+func (c *Conn) do(ctx context.Context, req wire.Request, resp wire.Message, extra time.Duration) error {
 	if err := c.Err(); err != nil {
 		return err
 	}

@@ -213,10 +213,11 @@ func (f *Fetcher) loop() {
 			return err
 		})
 		if c != nil {
+			// A routing command interrupted the dial, which cancels it: apply
+			// the command and dial again. A real failure shows up on the retry;
+			// reporting the cancellation would be a false BrokerDown.
 			f.apply(*c)
-			if err == nil || errors.Is(err, context.Canceled) {
-				continue
-			}
+			continue
 		}
 		if err != nil {
 			if f.ctx.Err() != nil {

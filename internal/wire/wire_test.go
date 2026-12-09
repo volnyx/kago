@@ -41,6 +41,11 @@ func TestGoldenRequests(t *testing.T) {
 		want func(g *golden)
 	}{
 		{"ApiVersions", &ApiVersionsRequest{}, func(g *golden) {}},
+		{"SaslHandshake", &SaslHandshakeRequest{Mechanism: "SCRAM-SHA-512"}, func(g *golden) { g.str("SCRAM-SHA-512") }},
+		{"SaslAuthenticate", &SaslAuthenticateRequest{AuthBytes: []byte("n,,n=u,r=x")}, func(g *golden) {
+			g.i32(10)
+			g.b = append(g.b, "n,,n=u,r=x"...)
+		}},
 		{"Metadata", &MetadataRequest{Topics: []string{"orders"}}, func(g *golden) {
 			g.i32(1)
 			g.str("orders")
@@ -162,8 +167,8 @@ func TestGoldenRequests(t *testing.T) {
 		})
 		seen[c.req.Key()] = true
 	}
-	if len(seen) != 11 {
-		t.Fatalf("golden tests cover %d APIs, want 11", len(seen))
+	if len(seen) != 13 || len(Pins) != 13 {
+		t.Fatalf("golden tests cover %d APIs, %d pinned; want 13", len(seen), len(Pins))
 	}
 }
 
@@ -206,6 +211,9 @@ func TestResponseRoundTrips(t *testing.T) {
 		&OffsetFetchResponse{Topics: []OffsetFetchResponseTopic{{Name: "t", Partitions: []OffsetFetchPartition{{Partition: 0, Offset: 7, LeaderEpoch: -1}}}}},
 		&OffsetCommitResponse{Topics: []OffsetCommitResponseTopic{{Name: "t", Partitions: []OffsetCommitPartitionResponse{{Partition: 0, ErrorCode: IllegalGeneration}}}}},
 		&ListOffsetsResponse{Topics: []ListOffsetsResponseTopic{{Name: "t", Partitions: []ListOffsetsPartitionResponse{{Partition: 0, Timestamp: -1, Offset: 10, LeaderEpoch: 2}}}}},
+		&SaslHandshakeResponse{ErrorCode: UnsupportedSaslMechanism, Mechanisms: []string{"PLAIN", "SCRAM-SHA-512"}},
+		&SaslAuthenticateResponse{ErrorCode: SaslAuthenticationFailed, ErrorMessage: &msg, AuthBytes: []byte("v=x"), SessionLifetimeMs: 3600000},
+		&SaslAuthenticateResponse{AuthBytes: []byte{}},
 		&FetchResponse{ThrottleTime: 100, Topics: []FetchResponseTopic{{Name: "t", Partitions: []FetchPartitionResponse{{Partition: 0, HighWatermark: 10, Aborted: []AbortedTransaction{{1, 2}}, PreferredReadReplica: -1, Records: []byte{1, 2, 3}}}}}},
 	}
 	for _, m := range cases {
@@ -393,6 +401,7 @@ func TestErrorClasses(t *testing.T) {
 		CoordinatorNotAvailable: ClassCoordinator, NotCoordinator: ClassCoordinator, CoordinatorLoadInProgress: ClassCoordinator,
 		RebalanceInProgress: ClassMembership, IllegalGeneration: ClassMembership, UnknownMemberID: ClassMembership, MemberIDRequired: ClassMembership,
 		TopicAuthorizationFailed: ClassFatal, GroupAuthorizationFailed: ClassFatal, InvalidGroupID: ClassFatal, UnsupportedVersion: ClassFatal, CorruptMessage: ClassFatal,
+		SaslAuthenticationFailed: ClassFatal, UnsupportedSaslMechanism: ClassFatal, IllegalSaslState: ClassFatal,
 	}
 	for c, cl := range want {
 		if c.Class() != cl {
@@ -402,5 +411,79 @@ func TestErrorClasses(t *testing.T) {
 	var ke *kt.Error
 	if err := Fatal(GroupAuthorizationFailed, "JoinGroup", ""); !errors.As(err, &ke) || !errors.Is(err, &kt.Error{Code: 30}) {
 		t.Fatal("fatal error must be *kt.Error matching by code")
+	}
+}
+
+func TestFlexiblePrimitivesRoundTrip(t *testing.T) {
+	str := "hello"
+	e := NewEncoder(nil)
+	e.Uvarint(300)
+	e.CompactString("")
+	e.CompactString(str)
+	e.CompactNullableString(nil)
+	e.CompactNullableString(&str)
+	e.CompactBytes(nil)
+	e.CompactBytes([]byte{})
+	e.CompactBytes([]byte{1, 2, 3})
+	e.CompactArrayLen(-1)
+	e.CompactArrayLen(2)
+	e.Tags(nil)
+	e.Tags([]TaggedField{{Tag: 0, Data: []byte{9}}, {Tag: 5, Data: nil}})
+	// Spot-check the encoding itself: 300 = 0xac 0x02; "" = 0x01; "hello" = 0x06 h e l l o.
+	if b := e.Bytes(); !bytes.Equal(b[:9], []byte{0xac, 0x02, 0x01, 0x06, 'h', 'e', 'l', 'l', 'o'}) {
+		t.Fatalf("encoding %x", b[:9])
+	}
+	d := NewDecoder(e.Bytes())
+	if d.Uvarint() != 300 || d.CompactString() != "" || d.CompactString() != str {
+		t.Fatal("uvarint / compact string")
+	}
+	if d.CompactNullableString() != nil || *d.CompactNullableString() != str {
+		t.Fatal("compact nullable string")
+	}
+	if d.CompactBytes() != nil || !bytes.Equal(d.CompactBytes(), []byte{}) || !bytes.Equal(d.CompactBytes(), []byte{1, 2, 3}) {
+		t.Fatal("compact bytes")
+	}
+	if d.CompactArrayLen(1) != -1 || d.CompactArrayLen(0) != 2 {
+		t.Fatal("compact array length")
+	}
+	if tags := d.Tags(); tags != nil {
+		t.Fatalf("empty tag section: %v", tags)
+	}
+	tags := d.Tags()
+	if len(tags) != 2 || tags[0].Tag != 0 || !bytes.Equal(tags[0].Data, []byte{9}) || tags[1].Tag != 5 || len(tags[1].Data) != 0 {
+		t.Fatalf("tags %v", tags)
+	}
+	if d.Err() != nil || d.Remaining() != 0 {
+		t.Fatalf("err %v remaining %d", d.Err(), d.Remaining())
+	}
+}
+
+func TestFlexiblePrimitivesRejectBadInput(t *testing.T) {
+	for name, b := range map[string][]byte{
+		"compact length past the buffer": {0x10, 'a'},
+		"array count past the buffer":    {0xff, 0xff, 0xff, 0x7f},
+		"truncated uvarint":              {0x80},
+		"tags out of order":              {0x02, 0x05, 0x00, 0x03, 0x00},
+		"duplicate tag":                  {0x02, 0x01, 0x00, 0x01, 0x00},
+		"tag data past the buffer":       {0x01, 0x00, 0x09, 0x01},
+		"tag count past the buffer":      {0x7f},
+	} {
+		d := NewDecoder(b)
+		switch name {
+		case "array count past the buffer":
+			d.CompactArrayLen(4)
+		case "compact length past the buffer":
+			d.CompactBytes()
+		case "truncated uvarint":
+			d.Uvarint()
+		default:
+			d.Tags()
+		}
+		if d.Err() == nil {
+			t.Errorf("%s: accepted %x", name, b)
+		}
+	}
+	if d := NewDecoder([]byte{0x00}); d.CompactString() != "" || d.Err() == nil {
+		t.Error("a null non-nullable compact string must fail")
 	}
 }

@@ -30,8 +30,11 @@ const (
 	RebalanceInProgress       ErrorCode = 27
 	TopicAuthorizationFailed  ErrorCode = 29
 	GroupAuthorizationFailed  ErrorCode = 30
+	UnsupportedSaslMechanism  ErrorCode = 33
+	IllegalSaslState          ErrorCode = 34
 	UnsupportedVersion        ErrorCode = 35
 	KafkaStorageError         ErrorCode = 56
+	SaslAuthenticationFailed  ErrorCode = 58
 	FencedLeaderEpoch         ErrorCode = 74
 	UnknownLeaderEpoch        ErrorCode = 75
 	MemberIDRequired          ErrorCode = 79
@@ -58,8 +61,11 @@ var names = map[ErrorCode]string{
 	RebalanceInProgress:       "REBALANCE_IN_PROGRESS",
 	TopicAuthorizationFailed:  "TOPIC_AUTHORIZATION_FAILED",
 	GroupAuthorizationFailed:  "GROUP_AUTHORIZATION_FAILED",
+	UnsupportedSaslMechanism:  "UNSUPPORTED_SASL_MECHANISM",
+	IllegalSaslState:          "ILLEGAL_SASL_STATE",
 	UnsupportedVersion:        "UNSUPPORTED_VERSION",
 	KafkaStorageError:         "KAFKA_STORAGE_ERROR",
+	SaslAuthenticationFailed:  "SASL_AUTHENTICATION_FAILED",
 	FencedLeaderEpoch:         "FENCED_LEADER_EPOCH",
 	UnknownLeaderEpoch:        "UNKNOWN_LEADER_EPOCH",
 	MemberIDRequired:          "MEMBER_ID_REQUIRED",
@@ -102,7 +108,8 @@ func (c ErrorCode) Class() Class {
 	case RebalanceInProgress, IllegalGeneration, UnknownMemberID, MemberIDRequired:
 		return ClassMembership
 	case TopicAuthorizationFailed, GroupAuthorizationFailed, InvalidGroupID, UnsupportedVersion, CorruptMessage,
-		InconsistentGroupProtocol, InvalidSessionTimeout, FencedInstanceID:
+		InconsistentGroupProtocol, InvalidSessionTimeout, FencedInstanceID,
+		SaslAuthenticationFailed, UnsupportedSaslMechanism, IllegalSaslState:
 		return ClassFatal
 	}
 	return ClassRetry

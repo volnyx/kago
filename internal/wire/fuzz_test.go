@@ -16,6 +16,7 @@ func FuzzDecoder(f *testing.F) {
 			&ApiVersionsResponse{}, &MetadataResponse{}, &FindCoordinatorResponse{}, &JoinGroupResponse{},
 			&SyncGroupResponse{}, &HeartbeatResponse{}, &LeaveGroupResponse{}, &OffsetFetchResponse{},
 			&OffsetCommitResponse{}, &ListOffsetsResponse{}, &FetchResponse{},
+			&SaslHandshakeResponse{}, &SaslAuthenticateResponse{}, &SaslHandshakeRequest{}, &SaslAuthenticateRequest{},
 			&FetchRequest{}, &JoinGroupRequest{}, &OffsetCommitRequest{}, &MetadataRequest{},
 		} {
 			d := NewDecoder(b)
@@ -35,6 +36,42 @@ func FuzzRecordSet(f *testing.F) {
 		res, err := DecodeRecordSet(b, "t", 0, 0)
 		if err == nil && res.Next < 0 {
 			t.Fatalf("negative next %d", res.Next)
+		}
+	})
+}
+
+// FuzzFlexible feeds arbitrary bytes to the flexible-encoding primitives: any
+// input returns an error or a value, never a panic, and never a slice longer
+// than the input.
+func FuzzFlexible(f *testing.F) {
+	e := NewEncoder(nil)
+	e.CompactString("abc")
+	e.CompactBytes([]byte{1, 2})
+	e.CompactArrayLen(3)
+	e.Tags([]TaggedField{{Tag: 1, Data: []byte{7}}})
+	f.Add(e.Bytes())
+	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0x0f})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		d := NewDecoder(b)
+		for i := 0; i < 8 && d.Err() == nil; i++ {
+			switch i % 4 {
+			case 0:
+				if s := d.CompactNullableString(); s != nil && len(*s) > len(b) {
+					t.Fatal("string longer than input")
+				}
+			case 1:
+				if p := d.CompactBytes(); len(p) > len(b) {
+					t.Fatal("bytes longer than input")
+				}
+			case 2:
+				if n := d.CompactArrayLen(1); n > len(b) {
+					t.Fatalf("array length %d from %d bytes", n, len(b))
+				}
+			case 3:
+				if tags := d.Tags(); len(tags) > len(b) {
+					t.Fatal("more tags than bytes")
+				}
+			}
 		}
 	})
 }

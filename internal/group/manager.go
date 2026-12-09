@@ -58,6 +58,7 @@ type Manager struct {
 	log     *slog.Logger
 
 	coord  *coordinator
+	mem    membership
 	store  kt.OffsetStore
 	pool   *work.Pool
 	budget *fetch.Budget
@@ -121,6 +122,7 @@ func New(cl *cluster.Cluster, st *status.Tracker, h work.Handler, opts Options) 
 		saveDone:   make(chan saveResult, 1),
 	}
 	m.coord = &coordinator{cl: cl, group: opts.GroupID, opts: opts.Conn}
+	m.mem = &classic{m: m}
 	m.store = opts.Store
 	if m.store == nil {
 		m.store = &brokerStore{k: m.coord}
@@ -178,11 +180,11 @@ func (m *Manager) Run(ctx context.Context) error {
 		return m.shutdown(ctx, err)
 	}
 	for {
-		tps, err := m.joinAndSync(ctx)
+		a, err := m.mem.Join(ctx)
 		if err != nil {
 			return m.shutdown(ctx, err)
 		}
-		if err := m.assign(ctx, tps); err != nil {
+		if err := m.assign(ctx, a.Partitions); err != nil {
 			return m.shutdown(ctx, err)
 		}
 		err = m.stable(ctx)
@@ -375,16 +377,22 @@ func (m *Manager) leaderAssign(members []wire.JoinGroupMember) []wire.SyncGroupA
 		}
 		ms = append(ms, Member{ID: jm.MemberID, Topics: s.Topics})
 	}
-	counts := map[string]int32{}
+	parts := map[string][]int32{}
 	if s := m.cl.Snapshot(); s != nil {
 		for t, n := range s.Partitions {
-			counts[t] = n
+			for p := int32(0); p < n; p++ {
+				parts[t] = append(parts[t], p)
+			}
 		}
 	}
-	plan := m.opts.Assignor.Assign(ms, counts)
+	plan := m.opts.Assignor.Assign(ms, parts)
 	var out []wire.SyncGroupAssignment
 	for _, mem := range ms {
-		out = append(out, wire.SyncGroupAssignment{MemberID: mem.ID, Assignment: wire.Assignment{Topics: plan[mem.ID]}.Encode()})
+		topics := map[string][]int32{}
+		for _, tp := range plan[mem.ID] {
+			topics[tp.Topic] = append(topics[tp.Topic], tp.Partition)
+		}
+		out = append(out, wire.SyncGroupAssignment{MemberID: mem.ID, Assignment: wire.Assignment{Topics: topics}.Encode()})
 	}
 	return out
 }
@@ -446,11 +454,13 @@ func (m *Manager) assign(ctx context.Context, tps []kt.TopicPartition) error {
 	hctx, cancel := context.WithCancel(ctx)
 	m.hbCancel = cancel
 	m.hbDone = make(chan struct{})
-	go m.heartbeat(hctx, m.generation, m.memberID, m.hbDone)
+	go m.heartbeat(hctx, m.hbDone)
 	return nil
 }
 
-func (m *Manager) heartbeat(ctx context.Context, gen int32, member string, done chan struct{}) {
+// heartbeat calls membership.Heartbeat every HeartbeatInterval and reports
+// each result to the manager goroutine.
+func (m *Manager) heartbeat(ctx context.Context, done chan struct{}) {
 	defer close(done)
 	t := time.NewTicker(m.opts.HeartbeatInterval)
 	defer t.Stop()
@@ -466,14 +476,9 @@ func (m *Manager) heartbeat(ctx context.Context, gen int32, member string, done 
 			return
 		case <-t.C:
 		}
-		var resp wire.HeartbeatResponse
-		err := m.coord.do(ctx, &wire.HeartbeatRequest{GroupID: m.opts.GroupID, GenerationID: gen, MemberID: member}, &resp,
-			func() wire.ErrorCode { return resp.ErrorCode })
+		err := m.mem.Heartbeat(ctx)
 		if ctx.Err() != nil {
 			return
-		}
-		if err == nil && resp.ErrorCode != wire.None {
-			err = codeErr(resp.ErrorCode, "Heartbeat")
 		}
 		send(err)
 	}
@@ -858,10 +863,7 @@ func (m *Manager) leave(ctx context.Context) {
 	}
 	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	var resp wire.LeaveGroupResponse
-	err := m.coord.do(lctx, &wire.LeaveGroupRequest{GroupID: m.opts.GroupID, Members: []wire.LeaveGroupMember{{MemberID: m.memberID}}},
-		&resp, func() wire.ErrorCode { return resp.ErrorCode })
-	if err != nil {
+	if err := m.mem.Leave(lctx); err != nil {
 		m.log.Warn("kago: LeaveGroup failed", "err", err)
 	}
 }

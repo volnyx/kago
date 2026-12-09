@@ -3,6 +3,7 @@ package work
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -239,8 +240,10 @@ func TestPanicRecoveredAndErrorStopsPartition(t *testing.T) {
 		t.Fatalf("panic not recovered as PanicError: %v", errs[0])
 	}
 	time.Sleep(20 * time.Millisecond)
-	if n := processed.Load(); n != 5 { // 3 on p0 (0,1,2), 2 on p1 (0,1); nothing after a failure
-		t.Fatalf("processed %d records, want 5", n)
+	// 3 on p0 (0,1,2) and 2 on p1 (0,1), plus the default single retry of each
+	// failing record; nothing after a failure.
+	if n := processed.Load(); n != 7 {
+		t.Fatalf("processed %d calls, want 7", n)
 	}
 	pts := p.CommitPoints()
 	if pts[tp(0)] != 2 || pts[tp(1)] != 1 {
@@ -297,4 +300,194 @@ func TestShutdownAbortIsNotAFailure(t *testing.T) {
 		t.Fatalf("aborted record committed: %v", pts)
 	}
 	p.Close(context.Background())
+}
+
+// countHandler counts log records per level.
+type countHandler struct {
+	mu     sync.Mutex
+	levels map[slog.Level]int
+}
+
+func (h *countHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.levels == nil {
+		h.levels = map[slog.Level]int{}
+	}
+	h.levels[r.Level]++
+	return nil
+}
+func (h *countHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *countHandler) WithGroup(string) slog.Handler      { return h }
+func (h *countHandler) count(l slog.Level) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.levels[l]
+}
+
+// runOne feeds records 0..n-1 of one partition through a pool and waits until
+// the partition fails or every record is done.
+func runOne(t *testing.T, n int64, h Handler, opts Options) (calls map[int64]int, failed error, commit int64) {
+	t.Helper()
+	var mu sync.Mutex
+	calls = map[int64]int{}
+	done := make(chan error, 1)
+	opts.OnError = func(_ kt.TopicPartition, _ int64, err error) { done <- err }
+	p := NewPool(context.Background(), func(ctx context.Context, r kt.Record) error {
+		mu.Lock()
+		calls[r.Offset]++
+		mu.Unlock()
+		return h(ctx, r)
+	}, opts)
+	defer p.Close(context.Background())
+	q := fetch.NewQueue()
+	p.Assign([]PartitionSpec{{TP: tp(0), Queue: q, Gen: 1, Start: 0}})
+	q.Push(batch(1, 0, 0, int(n)))
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case failed = <-done:
+			time.Sleep(10 * time.Millisecond)
+		case <-deadline:
+			t.Fatal("timed out")
+		case <-time.After(5 * time.Millisecond):
+			if p.CommitPoints()[tp(0)] != n {
+				continue
+			}
+		}
+		break
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	out := map[int64]int{}
+	for k, v := range calls {
+		out[k] = v
+	}
+	return out, failed, p.CommitPoints()[tp(0)]
+}
+
+func TestRetryAttemptsBelowOneMeanOne(t *testing.T) {
+	fail := func(ctx context.Context, r kt.Record) error {
+		if r.Offset == 1 {
+			return errors.New("always")
+		}
+		return nil
+	}
+	for _, attempts := range []int{-3, 0, 1} {
+		calls, err, commit := runOne(t, 3, fail, Options{RetryAttempts: attempts})
+		if calls[1] != 2 || err == nil || commit != 1 {
+			t.Fatalf("RetryAttempts=%d: %d calls on the failing record, err %v, commit %d; want 2 calls (1 try + 1 retry)", attempts, calls[1], err, commit)
+		}
+	}
+	calls, _, _ := runOne(t, 3, fail, Options{RetryAttempts: 3})
+	if calls[1] != 4 {
+		t.Fatalf("RetryAttempts=3: %d calls, want 4", calls[1])
+	}
+}
+
+func TestRetrySucceedsAndBackoffIsCalledPerRetry(t *testing.T) {
+	var mu sync.Mutex
+	var waits []int
+	seen := map[int64]int{}
+	flaky := func(ctx context.Context, r kt.Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		seen[r.Offset]++
+		if r.Offset == 0 && seen[0] < 3 {
+			return errors.New("transient")
+		}
+		return nil
+	}
+	backoff := func(n int) time.Duration {
+		mu.Lock()
+		waits = append(waits, n)
+		mu.Unlock()
+		return time.Millisecond
+	}
+	calls, err, commit := runOne(t, 2, flaky, Options{RetryAttempts: 5, Backoff: backoff})
+	if err != nil || commit != 2 || calls[0] != 3 {
+		t.Fatalf("err %v commit %d calls %v", err, commit, calls)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(waits) != 2 || waits[0] != 1 || waits[1] != 2 {
+		t.Fatalf("Backoff called with %v, want [1 2]", waits)
+	}
+}
+
+func TestOnHandlerErrorDropContinuesAndErrorStops(t *testing.T) {
+	bad := errors.New("poison")
+	h := func(ctx context.Context, r kt.Record) error {
+		if r.Offset == 1 {
+			return bad
+		}
+		return nil
+	}
+	var gotCause error
+	var gotOffset int64 = -1
+	drop := func(ctx context.Context, r kt.Record, err error) error {
+		gotCause, gotOffset = err, r.Offset
+		return nil
+	}
+	calls, err, commit := runOne(t, 4, h, Options{OnHandlerError: drop})
+	if err != nil || commit != 4 || calls[2] != 1 || calls[3] != 1 {
+		t.Fatalf("drop: err %v commit %d calls %v", err, commit, calls)
+	}
+	if !errors.Is(gotCause, bad) || gotOffset != 1 {
+		t.Fatalf("hook saw %v at %d", gotCause, gotOffset)
+	}
+	other := errors.New("dead-letter queue down")
+	_, err, commit = runOne(t, 4, h, Options{OnHandlerError: func(context.Context, kt.Record, error) error { return other }})
+	if !errors.Is(err, other) || commit != 1 {
+		t.Fatalf("hook error: err %v commit %d", err, commit)
+	}
+	_, err, commit = runOne(t, 4, h, Options{OnHandlerError: func(context.Context, kt.Record, error) error { panic("hook") }})
+	var pe *PanicError
+	if !errors.As(err, &pe) || commit != 1 {
+		t.Fatalf("hook panic: err %v commit %d", err, commit)
+	}
+}
+
+func TestEveryFailedTryIsLogged(t *testing.T) {
+	ch := &countHandler{}
+	h := func(ctx context.Context, r kt.Record) error {
+		if r.Offset == 0 {
+			return errors.New("nope")
+		}
+		return nil
+	}
+	_, err, _ := runOne(t, 1, h, Options{RetryAttempts: 2, Logger: slog.New(ch)})
+	if err == nil || ch.count(slog.LevelWarn) != 3 || ch.count(slog.LevelError) != 1 {
+		t.Fatalf("err %v, warn %d, error %d; want 3 warnings (one per try) and 1 error", err, ch.count(slog.LevelWarn), ch.count(slog.LevelError))
+	}
+}
+
+func TestBackoffWaitEndsOnRevokeAndIsNotLiveness(t *testing.T) {
+	failing := make(chan struct{}, 1)
+	p := NewPool(context.Background(), func(ctx context.Context, r kt.Record) error {
+		select {
+		case failing <- struct{}{}:
+		default:
+		}
+		return errors.New("fail")
+	}, Options{RetryAttempts: 3, Backoff: func(int) time.Duration { return time.Hour }})
+	defer p.Close(context.Background())
+	q := fetch.NewQueue()
+	p.Assign([]PartitionSpec{{TP: tp(0), Queue: q, Gen: 1, Start: 0}})
+	q.Push(batch(1, 0, 0, 1))
+	<-failing
+	time.Sleep(20 * time.Millisecond)
+	if stuck := p.Stuck(time.Millisecond); len(stuck) != 0 {
+		t.Fatalf("a backoff wait counted as a stuck handler: %v", stuck)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := p.Revoke(ctx, []kt.TopicPartition{tp(0)}); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("revoke waited %v for an hour-long backoff", time.Since(start))
+	}
 }

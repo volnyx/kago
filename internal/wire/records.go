@@ -4,24 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"slices"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/volnyx/kago/internal/kt"
-)
-
-// Compression codec IDs (RecordBatch attribute bits 0-2).
-const (
-	CompressionNone   int8 = 0
-	CompressionGzip   int8 = 1
-	CompressionSnappy int8 = 2
-	CompressionLZ4    int8 = 3
-	CompressionZstd   int8 = 4
 )
 
 const (
@@ -40,47 +30,6 @@ const (
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
-
-// Codec decompresses one RecordBatch records section.
-type Codec interface {
-	Decompress(src []byte) ([]byte, error)
-}
-
-// ErrUnsupportedCodec is wrapped when a batch uses a codec that is not registered.
-var ErrUnsupportedCodec = fmt.Errorf("wire: unsupported compression codec")
-
-var (
-	codecMu sync.RWMutex
-	codecs  = map[int8]Codec{CompressionGzip: gzipCodec{}}
-)
-
-// RegisterCodec installs a decompressor for a codec ID (e.g. LZ4 = 3, Zstd = 4).
-func RegisterCodec(id int8, c Codec) {
-	codecMu.Lock()
-	defer codecMu.Unlock()
-	codecs[id] = c
-}
-
-func lookupCodec(id int8) (Codec, bool) {
-	codecMu.RLock()
-	defer codecMu.RUnlock()
-	c, ok := codecs[id]
-	return c, ok
-}
-
-type gzipCodec struct{}
-
-// maxDecompressed bounds a single decompressed records section.
-const maxDecompressed = 256 << 20
-
-func (gzipCodec) Decompress(src []byte) ([]byte, error) {
-	r, err := gzip.NewReader(bytes.NewReader(src))
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	return io.ReadAll(io.LimitReader(r, maxDecompressed))
-}
 
 // DecodeResult is the outcome of decoding one partition's record set.
 type DecodeResult struct {
@@ -137,6 +86,9 @@ func DecodeRecordSet(set []byte, topic string, partition int32, fetchOffset int6
 				return res, fmt.Errorf("%w %d", ErrUnsupportedCodec, c)
 			}
 			out, err := codec.Decompress(data)
+			if errors.Is(err, ErrUnsupportedCodec) {
+				return res, err
+			}
 			if err != nil {
 				return res, ErrCorrupt(fmt.Sprintf("decompress codec %d: %v", c, err))
 			}
@@ -219,6 +171,9 @@ type BatchSpec struct {
 	Control         bool
 	LastOffsetDelta int32 // 0 = max record OffsetDelta
 	Records         []BatchRecord
+	// Compress encodes the records section for codecs other than gzip (tests
+	// stamp any codec ID with it).
+	Compress func([]byte) []byte
 }
 
 // AppendBatch encodes a RecordBatch v2 onto dst.
@@ -250,12 +205,15 @@ func AppendBatch(dst []byte, s BatchSpec) []byte {
 	if s.LastOffsetDelta > maxDelta {
 		maxDelta = s.LastOffsetDelta
 	}
-	if s.Compression == CompressionGzip {
+	switch {
+	case s.Compression == CompressionGzip:
 		var buf bytes.Buffer
 		w := gzip.NewWriter(&buf)
 		w.Write(recs)
 		w.Close()
 		recs = buf.Bytes()
+	case s.Compression != CompressionNone && s.Compress != nil:
+		recs = s.Compress(recs)
 	}
 	attrs := int16(s.Compression) & attrCompressionMask
 	if s.Control {

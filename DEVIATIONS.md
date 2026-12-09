@@ -1,16 +1,24 @@
-# Deviations from the design doc (rev 45)
+# Deviations from the design doc (rev 81)
 
 Each entry gives the doc section, what the doc says, what the code does, and why.
-Entries marked **doc should change** need a doc update before the next iteration.
+Entries marked **doc should change** need a doc decision before the next
+iteration. Entries 1–17 come from iteration 1 (rev 45); the user has not decided
+them yet, so they are kept unless rev 81 changed their section. Entries 18–25
+are new in iteration 2.
+
+**Resolved by rev 81:** the old entry 10 (`Retry` middleware semantics) is gone,
+because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
+`Backoff` and `OnHandlerError`, implemented as the doc describes.
 
 ## 1. Partition assignment is not user-replaceable (doc should change)
 
 - **Section:** Summary and scope.
 - **Doc says:** users can replace "partition assignment" along with offset
   storage, decoding, codecs and connections.
-- **Code does:** the `Assignor` interface exists internally
-  (`internal/group/assign.go`), but the public API exposes no hook to supply
-  one.
+- **Code does:** the `Assignor` interface now has exactly the doc's shape
+  (`Name()`, `Assign(members, partitions map[string][]int32)
+  map[string][]TopicPartition`, `internal/group/assign.go`), but rev 81's
+  Public API still exposes no hook to supply one.
 - **Why:** the doc's Public API section defines no assignor field, and the
   per-member metadata problem (entry 2) would need solving first. Either add a
   `Config.Assignor` or drop "partition assignment" from the summary.
@@ -66,6 +74,9 @@ Entries marked **doc should change** need a doc update before the next iteration
 - **Why:** the reader has to peek the head call's deadline to set the read
   deadline, which a channel can't do. Encoding in callers parallelises it.
   Behaviour (ordering, backpressure, desync detection) is unchanged.
+- **Iteration 2 adds:** a `sync.RWMutex` gate. Requests hold it shared; a
+  KIP-368 re-authentication takes it exclusively (see entry 22). The doc's
+  `Conn` sketch has no such field.
 
 ## 7. Helper goroutines on top of the fixed goroutine count
 
@@ -91,21 +102,19 @@ Entries marked **doc should change** need a doc update before the next iteration
   - `TopicPartition`, `Header`, `Generation`.
   - The `State` and `EventKind` constants.
   - Sentinels `ErrTopicAuthorization`, `ErrGroupAuthorization`,
-    `ErrInvalidGroupID`, `ErrUnsupportedVersion`, `ErrCorruptMessage`.
+    `ErrInvalidGroupID`, `ErrUnsupportedVersion`, `ErrCorruptMessage`, and new
+    in iteration 2 `ErrSASLAuthentication`, `ErrSASLMechanism` and
+    `ErrUnsupportedCodec`.
   - `HandlerError` (wraps a handler failure with partition and offset) and
     `DecodeError` (wraps a `Decoder` failure).
-  - `Codec` and `RegisterCodec(id int8, c Codec)`, the public hook the doc's
-    "pluggable Codec" needs.
+  - `Codec`, `RegisterCodec(id int8, c Codec)` and the codec IDs `CodecGzip`,
+    `CodecSnappy`, `CodecLZ4`, `CodecZstd`: the public side of the doc's
+    "a Codec registry can replace any of them".
 - **Why:** each is needed to use the listed API (types it references, errors
-  it returns) or to deliver a doc promise (pluggable codecs).
+  it returns, `errors.Is` targets for the fatal SASL codes) or to deliver a doc
+  promise (replaceable codecs).
 
-## 10. `Retry` semantics
-
-- **Section:** Public API.
-- **Doc says:** only the signature `Retry(attempts int, backoff time.Duration)`.
-- **Code does:** `attempts` is the total number of tries. Waits double each
-  time (backoff, 2×, 4×…), and retrying stops early once the handler's context
-  is done.
+## 10. (removed: resolved by rev 81, see above)
 
 ## 11. What exactly "Unavailable" means
 
@@ -148,7 +157,12 @@ Entries marked **doc should change** need a doc update before the next iteration
 - **Code does:** builds the expected bytes field by field from the protocol
   guide's layouts in an encoder-independent helper (`internal/wire/wire_test.go`).
 - **Why:** no broker or Wireshark capture is available in this environment.
-  Captured fixtures should be added when the real-broker tests run.
+  Captured fixtures should be added when the real-broker tests run. The same
+  applies to rev 81's "Golden Snappy (xerial), LZ4 and Zstd batches captured
+  from a real broker" (see also entry 18).
+- **Iteration 2:** the two SASL requests are covered the same way, and the
+  SCRAM implementation is checked byte for byte against the RFC 5802
+  (SHA-1) and RFC 7677 (SHA-256) example exchanges, client and server side.
 
 ## 15. The fuzz target checks for panics; the allocation bound is a unit test
 
@@ -158,7 +172,8 @@ Entries marked **doc should change** need a doc update before the next iteration
   against the remaining bytes before `make`) and proven by
   `TestArrayLenRejectsHugeCount` with `runtime.MemStats`.
 - **Why:** measuring allocation per fuzz input stops the world and slows
-  fuzzing by orders of magnitude.
+  fuzzing by orders of magnitude. The new `FuzzFlexible` target follows the
+  same rule and also asserts no decoded field is longer than its input.
 
 ## 16. Backoff jitter has a floor
 
@@ -170,6 +185,125 @@ Entries marked **doc should change** need a doc update before the next iteration
 
 - **Section:** Testing, real brokers.
 - **Code does:** `integration/` (`//go:build integration`),
-  `docker-compose.yml`, `docker-compose.3.yml` and `make integration` /
-  `make integration-3` are all in place. The tests compile, but this
-  environment has no Docker daemon, so they have never run against a broker.
+  `docker-compose.yml`, `docker-compose.3.yml`, `docker-compose.sasl.yml`
+  (SASL_SSL listener, certificates from `integration/gen-certs.sh`) and
+  `make integration` / `integration-3` / `integration-sasl` are all in place.
+  The tests compile and the certificate script and compose files were checked
+  here, but this environment has no Docker daemon, so they have never run
+  against a broker.
+
+## 18. Snappy, LZ4 and Zstd are not decoded yet (expected gap)
+
+- **Section:** Summary goals; RecordBatch v2 decoding; Key trade-offs,
+  Compression.
+- **Doc says:** all four codecs are built in; Snappy (xerial framing) and LZ4
+  via `klauspost/compress` and `pierrec/lz4`, Zstd via `klauspost/compress`.
+- **Code does:** gzip is built in (`internal/wire/codec_gzip.go`). Snappy, LZ4
+  and Zstd each have their own file (`codec_snappy.go`, `codec_lz4.go`,
+  `codec_zstd.go`) registered as built-ins, whose `Decompress` returns
+  `ErrUnsupportedCodec` naming the missing module. `Run` stops with an error
+  that `errors.Is(err, kago.ErrUnsupportedCodec)`. `RegisterCodec` replaces any
+  built-in (tested with a Snappy-ID batch and a test codec).
+- **Why:** this environment has no network, so the two modules cannot be
+  downloaded, and hand-writing the decompressors was ruled out. Adding the
+  modules is confined to those three files plus `go.mod`.
+- **Not a doc change:** the doc is right; this is the one known gap of the
+  build.
+
+## 19. TLS failures are retriable, not fatal (doc should change)
+
+- **Section:** Network layer, handshake; Error handling table.
+- **Doc says:** nothing about how a failed TLS handshake is classified.
+- **Code does:** a TLS failure (untrusted CA, certificate for another host,
+  plaintext client against a TLS listener) closes the connection with
+  `ErrConnClosed`, the Network class: kago retries with backoff, `Health()` and
+  `Events()` report the broker down, and `Run` returns `ErrUnavailable` after
+  `MaxUnavailable` (`TestPlaintextClientAgainstTLSBrokerNeverConnects`).
+- **Why:** a TLS error can be transient (a broker mid-restart, a certificate
+  being rotated), and the Network row of the error table already covers
+  connection failures. The doc could instead make certificate-verification
+  failures fatal so a misconfiguration fails fast; that needs a decision.
+
+## 20. An explicit `tls.Config.ServerName` is kept for every broker (doc should change)
+
+- **Section:** Network layer, handshake step 1.
+- **Doc says:** the expected server name is set per broker host on each dial.
+- **Code does:** exactly that when `ServerName` is empty (the usual case). If
+  the caller sets `ServerName`, it is used for every broker. The caller's
+  `tls.Config` is cloned, never modified.
+- **Why:** some deployments put all brokers behind one certificate name (an
+  SNI proxy, a private load balancer). The doc should say an explicit
+  `ServerName` wins.
+
+## 21. SASL pins are checked only when SASL is configured
+
+- **Section:** Network layer, handshake step 2; Protocol layer, pinned versions.
+- **Doc says:** a broker that lacks a pinned version is rejected at
+  `ApiVersions`.
+- **Code does:** the `SaslHandshake` and `SaslAuthenticate` pins are checked
+  only when `Config.SASL` is set.
+- **Why:** without SASL they are never sent, so rejecting a broker for them
+  would be a false incompatibility.
+
+## 22. Precise re-authentication rule
+
+- **Section:** Network layer, re-authentication.
+- **Doc says:** the connection re-authenticates between requests before the
+  KIP-368 session lifetime runs out.
+- **Code does:** after a successful exchange that returned a lifetime, the
+  connection marks itself due at 85% of it. The next request on it first takes
+  the gate exclusively, waits for every in-flight request to finish, runs
+  `SaslHandshake` + `SaslAuthenticate` again, then proceeds. An idle connection
+  therefore re-authenticates on its next request; the fake broker, like a real
+  one, only disconnects an expired session when a non-SASL request arrives.
+  A failed re-authentication closes the connection and returns the fatal
+  error.
+- **Why:** waiting for in-flight requests keeps the SASL exchange from
+  interleaving with other responses. No doc decision needed; this records the
+  exact rule.
+
+## 23. SCRAM details the doc does not specify
+
+- **Section:** Public API, SASL; Network layer.
+- **Code does:** the SCRAM client rejects a server iteration count below 4096
+  (Kafka's own floor), requires the server nonce to extend the client nonce,
+  rejects mandatory extensions, and verifies the server signature before
+  reporting success. Usernames are escaped per RFC 5802; no SASLprep
+  normalization is applied, so non-ASCII credentials must already be in their
+  normalized form.
+- **Why:** these are the RFC's and Kafka's rules. SASLprep needs Unicode
+  tables beyond the standard library.
+
+## 24. `ILLEGAL_SASL_STATE` (34) is classified fatal (doc should change)
+
+- **Section:** Error handling table, Fatal row.
+- **Doc says:** the Fatal row lists 29, 30, 58, 33, 24, 35, 2 and CRC mismatch.
+- **Code does:** also treats `ILLEGAL_SASL_STATE` (34) as fatal.
+- **Why:** it means the SASL exchange itself went wrong; retrying with the same
+  mechanism cannot help. The doc's table should list it.
+
+## 25. A backoff wait holds its worker (doc should mention)
+
+- **Section:** Processing model, handler errors and worker count.
+- **Doc says:** a failed `Handle` waits `Backoff(n)` before retry n; when
+  workers are capped, a worker gives up a partition after a quantum.
+- **Code does:** the retry loop, including its backoff waits, runs inside the
+  worker's turn, so while a partition backs off its worker is not available to
+  other partitions. With the default (one worker per partition) nothing else
+  waits. The wait ends at once on revoke or shutdown and is not counted by the
+  liveness clock (`TestBackoffWaitEndsOnRevokeAndIsNotLiveness`).
+- **Why:** releasing the worker mid-record would need a timer-driven re-queue
+  of a half-finished record. With `MaxWorkers` set, a long `Backoff` should be
+  sized with this in mind; the doc should say so.
+
+
+## 26. SASL mechanisms live in their own package
+
+- **Section:** Architecture overview, package table.
+- **Doc says:** `internal/conn` covers "Framing, pipelining, timeouts, TLS,
+  SASL".
+- **Code does:** `internal/conn` runs the TLS and SASL handshakes and
+  re-authentication; the mechanisms themselves (PLAIN, SCRAM client, and the
+  SCRAM server the fake cluster uses) are in `internal/sasl`.
+- **Why:** the fake cluster needs the SCRAM server side, which does not belong
+  in the connection package. The doc's table could list `internal/sasl`.

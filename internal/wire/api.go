@@ -1,6 +1,6 @@
 package wire
 
-// API keys for the 11 APIs kago speaks.
+// API keys for the 13 APIs kago speaks.
 const (
 	KeyFetch           int16 = 1
 	KeyListOffsets     int16 = 2
@@ -12,13 +12,17 @@ const (
 	KeyHeartbeat       int16 = 12
 	KeyLeaveGroup      int16 = 13
 	KeySyncGroup       int16 = 14
+	KeySaslHandshake   int16 = 17
 	KeyApiVersions     int16 = 18
+	KeySaslAuth        int16 = 36
 )
 
 // Pins is the one version kago uses per API. Every pin is at or past the
 // Kafka 2.1 baseline kept by Kafka 4.0 (KIP-896) and below flexible encoding.
 var Pins = map[int16]int16{
 	KeyApiVersions:     2,
+	KeySaslHandshake:   1,
+	KeySaslAuth:        1,
 	KeyMetadata:        7,
 	KeyFindCoordinator: 2,
 	KeyJoinGroup:       5,
@@ -56,6 +60,10 @@ func APIName(key int16) string {
 		return "SyncGroup"
 	case KeyApiVersions:
 		return "ApiVersions"
+	case KeySaslHandshake:
+		return "SaslHandshake"
+	case KeySaslAuth:
+		return "SaslAuthenticate"
 	}
 	return "Unknown"
 }
@@ -98,6 +106,10 @@ func NewRequest(key int16) Request {
 		return &ListOffsetsRequest{}
 	case KeyFetch:
 		return &FetchRequest{}
+	case KeySaslHandshake:
+		return &SaslHandshakeRequest{}
+	case KeySaslAuth:
+		return &SaslAuthenticateRequest{}
 	}
 	return nil
 }
@@ -1100,4 +1112,86 @@ func (r *FetchResponse) Decode(d *Decoder) {
 			p.Records = d.BytesField()
 		}
 	}
+}
+
+// ---------- SaslHandshake v1 ----------
+
+// SaslHandshakeRequest names the SASL mechanism the client will use.
+type SaslHandshakeRequest struct {
+	Mechanism string
+}
+
+func (*SaslHandshakeRequest) Key() int16          { return KeySaslHandshake }
+func (*SaslHandshakeRequest) Version() int16      { return 1 }
+func (r *SaslHandshakeRequest) Encode(e *Encoder) { e.String(r.Mechanism) }
+func (r *SaslHandshakeRequest) Decode(d *Decoder) { r.Mechanism = d.String() }
+
+// SaslHandshakeResponse lists the mechanisms the broker enables.
+type SaslHandshakeResponse struct {
+	ErrorCode  ErrorCode
+	Mechanisms []string
+}
+
+func (r *SaslHandshakeResponse) Encode(e *Encoder) {
+	e.Int16(int16(r.ErrorCode))
+	e.ArrayLen(len(r.Mechanisms))
+	for _, m := range r.Mechanisms {
+		e.String(m)
+	}
+}
+
+func (r *SaslHandshakeResponse) Decode(d *Decoder) {
+	r.ErrorCode = ErrorCode(d.Int16())
+	n := d.ArrayLen(2)
+	if n >= 0 {
+		r.Mechanisms = make([]string, n)
+		for i := range r.Mechanisms {
+			r.Mechanisms[i] = d.String()
+		}
+	}
+}
+
+// ---------- SaslAuthenticate v1 ----------
+
+// SaslAuthenticateRequest carries one SASL token.
+type SaslAuthenticateRequest struct {
+	AuthBytes []byte
+}
+
+func (*SaslAuthenticateRequest) Key() int16     { return KeySaslAuth }
+func (*SaslAuthenticateRequest) Version() int16 { return 1 }
+func (r *SaslAuthenticateRequest) Encode(e *Encoder) {
+	b := r.AuthBytes
+	if b == nil {
+		b = []byte{}
+	}
+	e.BytesField(b)
+}
+func (r *SaslAuthenticateRequest) Decode(d *Decoder) { r.AuthBytes = d.BytesField() }
+
+// SaslAuthenticateResponse carries the server's token and, from v1, the
+// session lifetime in milliseconds (KIP-368; 0 = no expiry).
+type SaslAuthenticateResponse struct {
+	ErrorCode         ErrorCode
+	ErrorMessage      *string
+	AuthBytes         []byte
+	SessionLifetimeMs int64
+}
+
+func (r *SaslAuthenticateResponse) Encode(e *Encoder) {
+	e.Int16(int16(r.ErrorCode))
+	e.NullableString(r.ErrorMessage)
+	b := r.AuthBytes
+	if b == nil {
+		b = []byte{}
+	}
+	e.BytesField(b)
+	e.Int64(r.SessionLifetimeMs)
+}
+
+func (r *SaslAuthenticateResponse) Decode(d *Decoder) {
+	r.ErrorCode = ErrorCode(d.Int16())
+	r.ErrorMessage = d.NullableString()
+	r.AuthBytes = d.BytesField()
+	r.SessionLifetimeMs = d.Int64()
 }

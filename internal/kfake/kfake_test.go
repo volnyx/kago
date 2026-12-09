@@ -20,7 +20,7 @@ func dial(t *testing.T, addr string, timeout time.Duration) *conn.Conn {
 	return c
 }
 
-func TestAllElevenAPIsAndProduceFetch(t *testing.T) {
+func TestAllThirteenAPIsAndProduceFetch(t *testing.T) {
 	f, err := New(Config{Brokers: 2, Topics: map[string]int32{"t": 2}})
 	if err != nil {
 		t.Fatal(err)
@@ -28,6 +28,15 @@ func TestAllElevenAPIsAndProduceFetch(t *testing.T) {
 	defer f.Close()
 	c := dial(t, f.Addrs()[0], 2*time.Second) // ApiVersions handshake
 	ctx := context.Background()
+	// SASL APIs answer on a cluster without users: no mechanism is enabled.
+	var hs wire.SaslHandshakeResponse
+	if err := c.Do(ctx, &wire.SaslHandshakeRequest{Mechanism: "PLAIN"}, &hs); err != nil || hs.ErrorCode != wire.UnsupportedSaslMechanism {
+		t.Fatalf("SaslHandshake: %v %v", err, hs.ErrorCode)
+	}
+	var sa wire.SaslAuthenticateResponse
+	if err := c.Do(ctx, &wire.SaslAuthenticateRequest{AuthBytes: []byte("x")}, &sa); err != nil || sa.ErrorCode != wire.IllegalSaslState {
+		t.Fatalf("SaslAuthenticate before handshake: %v %v", err, sa.ErrorCode)
+	}
 	var md wire.MetadataResponse
 	if err := c.Do(ctx, &wire.MetadataRequest{Topics: []string{"t", "nope"}}, &md); err != nil {
 		t.Fatal(err)

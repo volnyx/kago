@@ -11,6 +11,7 @@
 *.prof
 coverage*
 /testdata/fuzz/**/cache/
+/integration/certs/
 
 # Editors and OS
 .idea/

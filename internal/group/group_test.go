@@ -17,6 +17,25 @@ import (
 	"github.com/volnyx/kago/internal/wire"
 )
 
+// assignCounts runs an Assignor over topics given as partition counts and
+// regroups the result as member -> topic -> partitions.
+func assignCounts(a Assignor, ms []Member, counts map[string]int32) map[string]map[string][]int32 {
+	parts := map[string][]int32{}
+	for t, n := range counts {
+		for p := n - 1; p >= 0; p-- { // reversed: the assignor must sort
+			parts[t] = append(parts[t], p)
+		}
+	}
+	out := map[string]map[string][]int32{}
+	for id, tps := range a.Assign(ms, parts) {
+		out[id] = map[string][]int32{}
+		for _, tp := range tps {
+			out[id][tp.Topic] = append(out[id][tp.Topic], tp.Partition)
+		}
+	}
+	return out
+}
+
 func TestRangeAssignorTable(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -40,7 +59,7 @@ func TestRangeAssignorTable(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := Range{}.Assign(c.members, c.parts)
+			got := assignCounts(Range{}, c.members, c.parts)
 			if !reflect.DeepEqual(got, c.want) {
 				t.Fatalf("got %v want %v", got, c.want)
 			}
@@ -64,7 +83,7 @@ func TestRangeAssignorProperty(t *testing.T) {
 		for i := 0; i < nm; i++ {
 			ms = append(ms, Member{ID: fmt.Sprintf("m%02d", r.IntN(1000)*100+i), Topics: names})
 		}
-		got := Range{}.Assign(ms, topics)
+		got := assignCounts(Range{}, ms, topics)
 		for tn, n := range topics {
 			seen := map[int32]int{}
 			min, max := 1<<30, -1

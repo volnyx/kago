@@ -19,6 +19,7 @@ package kago
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,7 @@ import (
 	"github.com/volnyx/kago/internal/fetch"
 	"github.com/volnyx/kago/internal/group"
 	"github.com/volnyx/kago/internal/kt"
+	"github.com/volnyx/kago/internal/sasl"
 	"github.com/volnyx/kago/internal/status"
 	"github.com/volnyx/kago/internal/wire"
 	"github.com/volnyx/kago/internal/work"
@@ -49,7 +51,8 @@ type HandlerFunc func(ctx context.Context, r Record) error
 // Handle calls f.
 func (f HandlerFunc) Handle(ctx context.Context, r Record) error { return f(ctx, r) }
 
-// Middleware wraps a Handler (retries, metrics, tracing, dead-letter queues).
+// Middleware wraps a Handler (logging, metrics, tracing). Retries and
+// dead-letter handling are Config.RetryAttempts, Backoff and OnHandlerError.
 type Middleware func(Handler) Handler
 
 // Record is one consumed record. Key and Value alias the fetch buffer: they
@@ -129,36 +132,39 @@ func JSON[T any]() Decoder[T] {
 	})
 }
 
-// Retry retries a failing Handle up to attempts times in total, waiting
-// backoff, then twice that, and so on. It stops early when ctx is done.
-func Retry(attempts int, backoff time.Duration) Middleware {
-	if attempts < 1 {
-		attempts = 1
+type loggerKey struct{}
+
+func loggerFrom(ctx context.Context) *slog.Logger {
+	if l, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok && l != nil {
+		return l
 	}
-	return func(next Handler) Handler {
-		return HandlerFunc(func(ctx context.Context, r Record) error {
-			wait := backoff
-			var err error
-			for i := 0; i < attempts; i++ {
-				if err = next.Handle(ctx, r); err == nil || ctx.Err() != nil {
-					return err
-				}
-				if i == attempts-1 {
-					break
-				}
-				t := time.NewTimer(wait)
-				select {
-				case <-t.C:
-				case <-ctx.Done():
-					t.Stop()
-					return err
-				}
-				wait *= 2
-			}
-			return err
-		})
-	}
+	return slog.Default()
 }
+
+// Drop logs a record whose handler kept failing and skips it. Use it as
+// Config.OnHandlerError; it logs through Config.Logger.
+func Drop(ctx context.Context, r Record, err error) error {
+	loggerFrom(ctx).Warn("kago: dropping record after its handler kept failing",
+		"topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
+	return nil
+}
+
+// SASL authenticates each connection. PLAIN and SCRAM are built in; other
+// mechanisms (OAUTHBEARER, GSSAPI, cloud IAM) implement this interface.
+type SASL = kt.SASL
+
+// SASLSession is one authentication exchange on one connection.
+type SASLSession = kt.SASLSession
+
+// Plain returns SASL/PLAIN. It sends the password in clear text: use it only
+// with TLS.
+func Plain(user, pass string) SASL { return sasl.Plain{User: user, Pass: pass} }
+
+// ScramSHA256 returns SASL/SCRAM-SHA-256.
+func ScramSHA256(user, pass string) SASL { return sasl.ScramSHA256(user, pass) }
+
+// ScramSHA512 returns SASL/SCRAM-SHA-512.
+func ScramSHA512(user, pass string) SASL { return sasl.ScramSHA512(user, pass) }
 
 // StartOffset is where a partition with no saved offset starts.
 type StartOffset int
@@ -221,16 +227,30 @@ var (
 	ErrInvalidGroupID     = &Error{Code: int16(wire.InvalidGroupID), Name: wire.InvalidGroupID.String()}
 	ErrUnsupportedVersion = &Error{Code: int16(wire.UnsupportedVersion), Name: wire.UnsupportedVersion.String()}
 	ErrCorruptMessage     = &Error{Code: int16(wire.CorruptMessage), Name: wire.CorruptMessage.String()}
+	ErrSASLAuthentication = &Error{Code: int16(wire.SaslAuthenticationFailed), Name: wire.SaslAuthenticationFailed.String()}
+	ErrSASLMechanism      = &Error{Code: int16(wire.UnsupportedSaslMechanism), Name: wire.UnsupportedSaslMechanism.String()}
 )
+
+// ErrUnsupportedCodec is wrapped by Run's error when a batch uses a
+// compression codec this build cannot decode.
+var ErrUnsupportedCodec = wire.ErrUnsupportedCodec
 
 // ErrUnavailable is returned by Run once nothing could be fetched for MaxUnavailable.
 var ErrUnavailable = kt.ErrUnavailable
 
-// Codec decompresses one RecordBatch records section. None and gzip are built
-// in; register others (LZ4 = 3, Zstd = 4, Snappy = 2) with RegisterCodec.
+// Codec decompresses one RecordBatch records section. gzip, Snappy, LZ4 and
+// Zstd are built in; RegisterCodec replaces any of them.
 type Codec = wire.Codec
 
-// RegisterCodec installs a decompressor for a Kafka compression codec ID.
+// Kafka compression codec IDs, for RegisterCodec.
+const (
+	CodecGzip   int8 = wire.CompressionGzip
+	CodecSnappy int8 = wire.CompressionSnappy
+	CodecLZ4    int8 = wire.CompressionLZ4
+	CodecZstd   int8 = wire.CompressionZstd
+)
+
+// RegisterCodec replaces the decompressor for a Kafka compression codec ID.
 func RegisterCodec(id int8, c Codec) { wire.RegisterCodec(id, c) }
 
 // Config configures a Consumer. Only Brokers, GroupID and Topics are
@@ -244,12 +264,18 @@ type Config struct {
 
 	// Optional: zero values mean the defaults shown.
 	ClientID         string        // "kago"
+	TLS              *tls.Config   // nil = plaintext
+	SASL             SASL          // nil = no authentication
 	MaxWorkers       int           // 0 = one per assigned partition
 	StartOffset      StartOffset   // Earliest (default) | Latest
 	CommitInterval   time.Duration // 5s
 	SkipRevokeCommit bool          // false = save offsets on revoke and shutdown
 	Offsets          OffsetStore   // nil = broker store
 	MaxUnavailable   time.Duration // 2m; then Run returns ErrUnavailable
+
+	RetryAttempts  int                                                  // retries after a failed Handle; values below 1 mean 1
+	Backoff        func(retry int) time.Duration                        // wait before retry n (from 1); nil = retry immediately
+	OnHandlerError func(ctx context.Context, r Record, err error) error // after the last retry; nil = stop Run; return nil to drop
 
 	SessionTimeout    time.Duration // 45s
 	HeartbeatInterval time.Duration // 3s
@@ -262,7 +288,7 @@ type Config struct {
 	MaxBufferedBytes        int64         // 64 MiB for the whole consumer
 	MaxBufferedPerPartition int64         // 4 MiB
 
-	Dial   func(ctx context.Context, network, addr string) (net.Conn, error) // TLS, tests
+	Dial   func(ctx context.Context, network, addr string) (net.Conn, error) // tests, custom networking
 	Logger *slog.Logger
 
 	OnAssigned func(ctx context.Context, tps []TopicPartition)
@@ -392,8 +418,9 @@ func (c *Consumer) Events() <-chan Event { return c.tracker.Events() }
 
 // Run joins the group and processes records until ctx is cancelled (it then
 // drains in-flight handlers, saves offsets, leaves the group and returns nil)
-// or a terminal error occurs: the handler's error (a *HandlerError), a fatal
-// Kafka error (*Error), or ErrUnavailable. Transient errors never reach Run;
+// or a terminal error occurs: a handler's error once its retries ran out and
+// OnHandlerError did not drop it (a *HandlerError), a fatal Kafka error
+// (*Error, including authentication and authorization), or ErrUnavailable. Transient errors never reach Run;
 // they show in Health and Events. Run may be called once.
 func (c *Consumer) Run(ctx context.Context) error {
 	if !c.started.CompareAndSwap(false, true) {
@@ -404,9 +431,16 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if cfg.StartOffset == Latest {
 		reset = wire.TimestampLatest
 	}
-	copts := conn.Options{ClientID: cfg.ClientID, RequestTimeout: c.tune.requestTimeout}
+	copts := conn.Options{ClientID: cfg.ClientID, RequestTimeout: c.tune.requestTimeout, TLS: cfg.TLS, SASL: cfg.SASL}
 	if cfg.Dial != nil {
 		copts.Dial = cfg.Dial
+	}
+	var onErr func(ctx context.Context, r kt.Record, err error) error
+	if cfg.OnHandlerError != nil {
+		hook, logger := cfg.OnHandlerError, cfg.Logger
+		onErr = func(ctx context.Context, r kt.Record, err error) error {
+			return hook(context.WithValue(ctx, loggerKey{}, logger), Record(r), err)
+		}
 	}
 	cl := cluster.New(cluster.Options{
 		Seeds: cfg.Brokers, Topics: cfg.Topics, Conn: copts, MaxAge: c.tune.metadataMaxAge,
@@ -423,7 +457,8 @@ func (c *Consumer) Run(ctx context.Context) error {
 			MaxWait: cfg.FetchMaxWait, MinBytes: cfg.FetchMinBytes, MaxBytes: cfg.FetchMaxBytes, PartitionMaxBytes: cfg.PartitionMaxBytes,
 			PerPartitionCap: cfg.MaxBufferedPerPartition, ResetTimestamp: reset, Budget: fetch.NewBudget(cfg.MaxBufferedBytes), Logger: cfg.Logger,
 		},
-		Work:       work.Options{MaxWorkers: cfg.MaxWorkers, Quantum: c.tune.quantum, QuantumTime: c.tune.quantumTime},
+		Work: work.Options{MaxWorkers: cfg.MaxWorkers, Quantum: c.tune.quantum, QuantumTime: c.tune.quantumTime,
+			RetryAttempts: cfg.RetryAttempts, Backoff: cfg.Backoff, OnHandlerError: onErr, Logger: cfg.Logger},
 		BackoffMin: c.tune.backoffMin, BackoffMax: c.tune.backoffMax,
 		LivenessCheck: c.tune.livenessCheck, ShutdownTimeout: c.tune.shutdownTimeout, Logger: cfg.Logger,
 	})

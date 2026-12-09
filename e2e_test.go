@@ -3,6 +3,8 @@ package kago
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -307,10 +309,10 @@ func TestPanicStopsRun(t *testing.T) {
 	}
 }
 
-func TestRetryMiddleware(t *testing.T) {
+func TestRetryAttemptsAndBackoff(t *testing.T) {
 	f := newFake(t, 1, map[string]int32{"orders": 1})
 	produce(f, "orders", 1, 3)
-	var attempts atomic.Int32
+	var attempts, waits atomic.Int32
 	col := newCollector()
 	col.hook = func(ctx context.Context, r Record) error {
 		if r.Offset == 1 && attempts.Add(1) < 3 {
@@ -318,12 +320,58 @@ func TestRetryMiddleware(t *testing.T) {
 		}
 		return nil
 	}
-	start(t, fastConfig(f, "g", "orders"), col, Retry(3, 5*time.Millisecond))
+	cfg := fastConfig(f, "g", "orders")
+	cfg.RetryAttempts = 3
+	cfg.Backoff = func(n int) time.Duration { waits.Add(1); return time.Duration(n) * 5 * time.Millisecond }
+	start(t, cfg, col)
 	eventually(t, 10*time.Second, "all three", func() bool { return col.count() == 3 })
-	if attempts.Load() != 3 {
-		t.Fatalf("attempts %d", attempts.Load())
+	if attempts.Load() != 3 || waits.Load() != 2 {
+		t.Fatalf("attempts %d, backoff waits %d; want 3 and 2", attempts.Load(), waits.Load())
 	}
 }
+
+func TestDropSkipsPoisonRecordAndLogsThroughConfigLogger(t *testing.T) {
+	f := newFake(t, 1, map[string]int32{"orders": 1})
+	produce(f, "orders", 1, 4)
+	var poison atomic.Int32
+	col := newCollector()
+	col.hook = func(ctx context.Context, r Record) error {
+		if r.Offset == 1 {
+			poison.Add(1)
+			return errors.New("poison")
+		}
+		return nil
+	}
+	var logged strings.Builder
+	var mu sync.Mutex
+	cfg := fastConfig(f, "g", "orders")
+	cfg.OnHandlerError = Drop
+	cfg.Logger = slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logged.Write(p)
+	}), nil))
+	r := start(t, cfg, col)
+	eventually(t, 10*time.Second, "records after the poison one", func() bool { return col.has("orders", 0, 3) })
+	if err := r.stop(t); err != nil {
+		t.Fatal(err)
+	}
+	if poison.Load() != 2 {
+		t.Fatalf("poison record tried %d times, want 2 (try + default retry)", poison.Load())
+	}
+	if got := f.Committed("g", "orders", 0); got != 4 {
+		t.Fatalf("committed %d, want 4: a dropped record counts as done", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(logged.String(), "dropping record") || strings.Count(logged.String(), "handler failed") < 2 {
+		t.Fatalf("log does not show both failed tries and the drop:\n%s", logged.String())
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
 
 func TestMaxWorkersCapsConcurrencyKeepsOrder(t *testing.T) {
 	f := newFake(t, 2, map[string]int32{"orders": 6})
@@ -457,5 +505,21 @@ func TestSessionExpiryUnknownMemberRejoins(t *testing.T) {
 	case <-r.finished:
 		t.Fatalf("Run returned: %v", r.err)
 	default:
+	}
+}
+
+// Regression: a routing command that interrupted a fetcher's dial at startup
+// was reported as BrokerDown + PartitionsParked although nothing failed.
+func TestStartupEmitsNoFalseBrokerDown(t *testing.T) {
+	for i := 0; i < 3; i++ {
+		f := newFake(t, 3, map[string]int32{"orders": 6})
+		r := start(t, fastConfig(f, "g", "orders"), newCollector())
+		ev := watch(r)
+		eventually(t, 10*time.Second, "joined", func() bool { return f.Stable("g", 1) })
+		time.Sleep(300 * time.Millisecond)
+		if ev.has(BrokerDown) || ev.has(PartitionsParked) {
+			t.Fatalf("run %d: BrokerDown %v, PartitionsParked %v with every broker up", i, ev.has(BrokerDown), ev.has(PartitionsParked))
+		}
+		r.stop(t)
 	}
 }

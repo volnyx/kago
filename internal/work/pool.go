@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -59,8 +61,18 @@ type Options struct {
 	Quantum     int           // records per turn when workers are shared (default 100)
 	QuantumTime time.Duration // time per turn (default 10 ms)
 	Budget      *fetch.Budget // bytes are released as batches reach a worker
-	// OnError reports a handler failure (not an abort caused by revocation).
+	// RetryAttempts is how many times a failed Handle is retried; values below
+	// 1 mean 1, so a wrong or forgotten setting never turns retries off.
+	RetryAttempts int
+	// Backoff is the wait before retry n (from 1); nil retries immediately.
+	Backoff func(retry int) time.Duration
+	// OnHandlerError runs after the last retry. Returning nil drops the record
+	// and moves on; returning an error (or a nil hook) stops the partition.
+	OnHandlerError func(ctx context.Context, r kt.Record, err error) error
+	// OnError reports a handler failure that stops the partition (not an abort
+	// caused by revocation).
 	OnError func(tp kt.TopicPartition, offset int64, err error)
+	Logger  *slog.Logger
 	Now     func() time.Time
 }
 
@@ -120,6 +132,12 @@ func NewPool(ctx context.Context, h Handler, opts Options) *Pool {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.RetryAttempts < 1 {
+		opts.RetryAttempts = 1
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	p := &Pool{h: h, opts: opts, base: ctx, parts: map[kt.TopicPartition]*pstate{}}
 	p.cond = sync.NewCond(&p.mu)
@@ -238,7 +256,7 @@ func (p *Pool) process(ps *pstate) {
 			continue
 		}
 		rec := ps.cur[0]
-		if err := p.call(ps, rec); err != nil {
+		if err := p.handle(ps, rec); err != nil {
 			if ps.ctx.Err() != nil {
 				return // aborted by revocation or shutdown: not a failure, not committed
 			}
@@ -255,6 +273,61 @@ func (p *Pool) process(ps *pstate) {
 		ps.cur = ps.cur[1:]
 		n++
 	}
+}
+
+// handle runs one record under the retry policy: up to RetryAttempts retries,
+// waiting Backoff(n) before retry n, every failed try logged at warning level.
+// When the retries run out, OnHandlerError decides. It returns nil when the
+// record is done (handled, or dropped by the hook). Waits end at once when the
+// partition is revoked or the pool closes; the liveness clock covers each
+// Handle call, not the waits between them.
+func (p *Pool) handle(ps *pstate, rec kt.Record) error {
+	err := p.call(ps, rec)
+	for try := 1; err != nil; try++ {
+		if ps.ctx.Err() != nil {
+			return err
+		}
+		p.opts.Logger.Warn("kago: handler failed", "partition", ps.tp.String(), "offset", rec.Offset, "try", try, "err", err)
+		if try > p.opts.RetryAttempts {
+			break
+		}
+		if p.opts.Backoff != nil {
+			if d := p.opts.Backoff(try); d > 0 {
+				t := time.NewTimer(d)
+				select {
+				case <-t.C:
+				case <-ps.ctx.Done():
+					t.Stop()
+					return err
+				}
+			}
+		}
+		err = p.call(ps, rec)
+	}
+	if err == nil {
+		return nil
+	}
+	if p.opts.OnHandlerError != nil {
+		herr := p.hook(ps, rec, err)
+		if herr == nil {
+			return nil // dropped: the record counts as done
+		}
+		err = herr
+	}
+	if ps.ctx.Err() == nil {
+		p.opts.Logger.Error("kago: handler failed after retries, stopping", "partition", ps.tp.String(), "offset", rec.Offset, "err", err)
+	}
+	return err
+}
+
+// hook runs OnHandlerError, recovering a panic as an error.
+func (p *Pool) hook(ps *pstate, rec kt.Record, cause error) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = &PanicError{Value: v, Stack: debug.Stack()}
+		}
+	}()
+	return p.opts.OnHandlerError(ps.ctx, rec, cause)
 }
 
 func (p *Pool) call(ps *pstate, rec kt.Record) (err error) {

@@ -2,14 +2,18 @@
 
 // Package integration runs kago against real Kafka brokers in Docker.
 //
-//	make integration      # single node: TestSingle*
-//	make integration-3    # three brokers: TestThree*
+//	make integration       # single node: TestSingle*
+//	make integration-3     # three brokers: TestThree*
+//	make integration-sasl  # SASL_SSL listener: TestSASL*
 //
 // Test data comes from the image's kafka-console-producer.sh.
 package integration
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -337,4 +341,67 @@ func TestThreeTwoMembersAtLeastOnce(t *testing.T) {
 	a.stop(t) // the other member takes over a's partitions
 	all = append(all, produce(t, containerOf(2), topic, "b", 300)...)
 	eventually(t, 120*time.Second, "consumed set covers produced set", func() bool { return s.covers(all) })
+}
+
+// ---------- SASL_SSL (make integration-sasl) ----------
+
+const secure = "kago-kafka-sasl"
+
+// secureConfig points kago at the SASL_SSL listener with TLS trusting the
+// generated test CA. Skipped unless make integration-sasl set the variables.
+func secureConfig(t *testing.T, mech kago.SASL) func(*kago.Config) {
+	t.Helper()
+	addr, caFile := os.Getenv("KAGO_SASL_BROKERS"), os.Getenv("KAGO_CA")
+	if addr == "" || caFile == "" {
+		t.Skip("run with make integration-sasl")
+	}
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		t.Fatal("no certificate in " + caFile)
+	}
+	return func(c *kago.Config) {
+		c.Brokers = strings.Split(addr, ",")
+		c.TLS = &tls.Config{RootCAs: pool}
+		c.SASL = mech
+		c.MaxUnavailable = 30 * time.Second
+	}
+}
+
+func TestSASLSSLConsume(t *testing.T) {
+	for name, mech := range map[string]kago.SASL{
+		"SCRAM-SHA-512": kago.ScramSHA512("kago", "kago-secret"),
+		"PLAIN":         kago.Plain("kago", "kago-secret"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			mod := secureConfig(t, mech)
+			topic := uniq(t)
+			createTopic(t, secure, topic, 3, 1)
+			vals := produce(t, secure, topic, "v", 200)
+			s := &sink{seen: map[string]int{}}
+			r := start(t, "g-"+topic, topic, s, mod)
+			eventually(t, 60*time.Second, "all records over SASL_SSL", func() bool { return s.covers(vals) })
+			if err := r.stop(t); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSASLSSLBadPasswordIsFatal(t *testing.T) {
+	mod := secureConfig(t, kago.ScramSHA512("kago", "wrong"))
+	topic := uniq(t)
+	createTopic(t, secure, topic, 1, 1)
+	r := start(t, "g-"+topic, topic, &sink{seen: map[string]int{}}, mod)
+	select {
+	case <-r.finished:
+	case <-time.After(60 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if !errors.Is(r.err, kago.ErrSASLAuthentication) {
+		t.Fatalf("want ErrSASLAuthentication, got %v", r.err)
+	}
 }
