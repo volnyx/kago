@@ -1,0 +1,297 @@
+// Package wire implements the Kafka wire protocol for the 11 APIs kago pins,
+// plus RecordBatch v2.
+package wire
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+)
+
+// Encoder appends big-endian primitives to a byte slice. No reflection, no io.Writer.
+type Encoder struct {
+	b []byte
+}
+
+// NewEncoder returns an encoder that appends to buf[:0].
+func NewEncoder(buf []byte) *Encoder { return &Encoder{b: buf[:0]} }
+
+func (e *Encoder) Bytes() []byte { return e.b }
+func (e *Encoder) Len() int      { return len(e.b) }
+
+func (e *Encoder) Int8(v int8) { e.b = append(e.b, byte(v)) }
+func (e *Encoder) Bool(v bool) {
+	if v {
+		e.b = append(e.b, 1)
+	} else {
+		e.b = append(e.b, 0)
+	}
+}
+func (e *Encoder) Int16(v int16)   { e.b = binary.BigEndian.AppendUint16(e.b, uint16(v)) }
+func (e *Encoder) Int32(v int32)   { e.b = binary.BigEndian.AppendUint32(e.b, uint32(v)) }
+func (e *Encoder) Int64(v int64)   { e.b = binary.BigEndian.AppendUint64(e.b, uint64(v)) }
+func (e *Encoder) Uint32(v uint32) { e.b = binary.BigEndian.AppendUint32(e.b, v) }
+
+// Varint appends a zigzag varint (Kafka's varint and varlong).
+func (e *Encoder) Varint(v int64) { e.b = binary.AppendVarint(e.b, v) }
+
+func (e *Encoder) String(s string) {
+	e.Int16(int16(len(s)))
+	e.b = append(e.b, s...)
+}
+
+// NullableString writes -1 for nil.
+func (e *Encoder) NullableString(s *string) {
+	if s == nil {
+		e.Int16(-1)
+		return
+	}
+	e.String(*s)
+}
+
+// BytesField writes an int32-length byte field; nil writes -1 (null).
+func (e *Encoder) BytesField(b []byte) {
+	if b == nil {
+		e.Int32(-1)
+		return
+	}
+	e.Int32(int32(len(b)))
+	e.b = append(e.b, b...)
+}
+
+// Raw appends bytes with no length prefix.
+func (e *Encoder) Raw(b []byte) { e.b = append(e.b, b...) }
+
+// ArrayLen writes an int32 array length; n < 0 writes null.
+func (e *Encoder) ArrayLen(n int) { e.Int32(int32(n)) }
+
+// VarBytes writes a varint-length byte field (record key/value); nil writes -1.
+func (e *Encoder) VarBytes(b []byte) {
+	if b == nil {
+		e.Varint(-1)
+		return
+	}
+	e.Varint(int64(len(b)))
+	e.b = append(e.b, b...)
+}
+
+// Placeholder32 reserves 4 bytes and returns their position for PatchInt32.
+func (e *Encoder) Placeholder32() int {
+	p := len(e.b)
+	e.b = append(e.b, 0, 0, 0, 0)
+	return p
+}
+
+// PatchInt32 overwrites a reserved int32.
+func (e *Encoder) PatchInt32(pos int, v int32) {
+	binary.BigEndian.PutUint32(e.b[pos:], uint32(v))
+}
+
+// Decoder walks a byte slice with a sticky error: after the first failure every
+// read returns a zero value, so decode functions read straight through and
+// check Err once at the end.
+type Decoder struct {
+	b   []byte
+	off int
+	err error
+}
+
+// ErrShort is returned when a field runs past the end of the buffer.
+var ErrShort = errors.New("wire: short buffer")
+
+// ErrBadLength is returned for a negative or impossible length.
+var ErrBadLength = errors.New("wire: bad length")
+
+func NewDecoder(b []byte) *Decoder { return &Decoder{b: b} }
+
+func (d *Decoder) Err() error     { return d.err }
+func (d *Decoder) Remaining() int { return len(d.b) - d.off }
+func (d *Decoder) Offset() int    { return d.off }
+
+// Fail records err if no error is recorded yet.
+func (d *Decoder) Fail(err error) {
+	if d.err == nil {
+		d.err = err
+	}
+}
+
+func (d *Decoder) take(n int) []byte {
+	if d.err != nil {
+		return nil
+	}
+	if n < 0 || n > len(d.b)-d.off {
+		d.err = ErrShort
+		return nil
+	}
+	p := d.b[d.off : d.off+n : d.off+n]
+	d.off += n
+	return p
+}
+
+func (d *Decoder) Int8() int8 {
+	p := d.take(1)
+	if p == nil {
+		return 0
+	}
+	return int8(p[0])
+}
+
+func (d *Decoder) Bool() bool { return d.Int8() != 0 }
+
+func (d *Decoder) Int16() int16 {
+	p := d.take(2)
+	if p == nil {
+		return 0
+	}
+	return int16(binary.BigEndian.Uint16(p))
+}
+
+func (d *Decoder) Int32() int32 {
+	p := d.take(4)
+	if p == nil {
+		return 0
+	}
+	return int32(binary.BigEndian.Uint32(p))
+}
+
+func (d *Decoder) Uint32() uint32 {
+	p := d.take(4)
+	if p == nil {
+		return 0
+	}
+	return binary.BigEndian.Uint32(p)
+}
+
+func (d *Decoder) Int64() int64 {
+	p := d.take(8)
+	if p == nil {
+		return 0
+	}
+	return int64(binary.BigEndian.Uint64(p))
+}
+
+// Varint reads a zigzag varint.
+func (d *Decoder) Varint() int64 {
+	if d.err != nil {
+		return 0
+	}
+	v, n := binary.Varint(d.b[d.off:])
+	if n <= 0 {
+		d.err = ErrShort
+		return 0
+	}
+	d.off += n
+	return v
+}
+
+func (d *Decoder) String() string {
+	n := int(d.Int16())
+	if d.err != nil {
+		return ""
+	}
+	if n < 0 {
+		d.err = ErrBadLength
+		return ""
+	}
+	p := d.take(n)
+	return string(p)
+}
+
+// NullableString returns nil for a null string.
+func (d *Decoder) NullableString() *string {
+	n := int(d.Int16())
+	if d.err != nil || n == -1 {
+		return nil
+	}
+	if n < 0 {
+		d.err = ErrBadLength
+		return nil
+	}
+	s := string(d.take(n))
+	if d.err != nil {
+		return nil
+	}
+	return &s
+}
+
+// BytesField reads an int32-length byte field. The result aliases the buffer;
+// null returns nil.
+func (d *Decoder) BytesField() []byte {
+	n := int(d.Int32())
+	if d.err != nil || n == -1 {
+		return nil
+	}
+	if n < 0 {
+		d.err = ErrBadLength
+		return nil
+	}
+	p := d.take(n)
+	if p == nil && d.err == nil {
+		return []byte{}
+	}
+	return p
+}
+
+// VarBytes reads a varint-length byte field; -1 returns nil.
+func (d *Decoder) VarBytes() []byte {
+	n := d.Varint()
+	if d.err != nil || n == -1 {
+		return nil
+	}
+	if n < 0 || n > math.MaxInt32 {
+		d.err = ErrBadLength
+		return nil
+	}
+	p := d.take(int(n))
+	if p == nil && d.err == nil {
+		return []byte{}
+	}
+	return p
+}
+
+// ArrayLen reads an int32 array length. minElem is the smallest encoded size of
+// one element; the count is rejected if the remaining buffer cannot hold it, so
+// a corrupt count can never drive a large allocation. Null (-1) returns -1.
+func (d *Decoder) ArrayLen(minElem int) int {
+	n := int(d.Int32())
+	if d.err != nil {
+		return 0
+	}
+	if n == -1 {
+		return -1
+	}
+	if n < 0 {
+		d.err = ErrBadLength
+		return 0
+	}
+	if minElem < 1 {
+		minElem = 1
+	}
+	if n > d.Remaining()/minElem {
+		d.err = fmt.Errorf("%w: array of %d", ErrBadLength, n)
+		return 0
+	}
+	return n
+}
+
+// Count clamps a possibly-null array length to >= 0.
+func Count(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// Skip advances n bytes.
+func (d *Decoder) Skip(n int) { d.take(n) }
+
+// Rest returns the unread bytes.
+func (d *Decoder) Rest() []byte {
+	if d.err != nil {
+		return nil
+	}
+	p := d.b[d.off:]
+	d.off = len(d.b)
+	return p
+}

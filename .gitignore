@@ -1,0 +1,19 @@
+# Build outputs
+/bin/
+/dist/
+/kago-meta
+/kago-tail
+*.exe
+*.test
+
+# Test and profiling artifacts
+*.out
+*.prof
+coverage*
+/testdata/fuzz/**/cache/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
