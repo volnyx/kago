@@ -18,3 +18,7 @@ coverage*
 .vscode/
 *.swp
 .DS_Store
+
+# Benchmark and real-broker test output
+/bench/results/
+/test-results/

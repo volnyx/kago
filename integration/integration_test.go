@@ -52,18 +52,28 @@ func docker(t *testing.T, stdin string, args ...string) string {
 // Platform 5.4) in /usr/bin without one, and its console producer still takes
 // --broker-list (KIP-499 arrived in 2.5): KAGO_LEGACY_TOOLS=1 selects that.
 func kafkaTool(t *testing.T, container, stdin, tool string, args ...string) string {
-	path, flag := "/opt/kafka/bin/"+tool, "--bootstrap-server"
-	if os.Getenv("KAGO_LEGACY_TOOLS") == "1" {
-		path = "/usr/bin/" + strings.TrimSuffix(tool, ".sh")
-		if tool == "kafka-console-producer.sh" {
-			flag = "--broker-list"
-		}
+	flag := "--bootstrap-server"
+	if legacyTools() && tool == "kafka-console-producer.sh" {
+		flag = "--broker-list"
 	}
-	return docker(t, stdin, append([]string{"exec", "-i", container, path, flag, "localhost:9092"}, args...)...)
+	return docker(t, stdin, append([]string{"exec", "-i", container, toolPath(tool), flag, "localhost:9092"}, args...)...)
 }
 
+func legacyTools() bool { return os.Getenv("KAGO_LEGACY_TOOLS") == "1" }
+
+// toolPath is where the image keeps a command-line tool (see kafkaTool).
+func toolPath(tool string) string {
+	if legacyTools() {
+		return "/usr/bin/" + strings.TrimSuffix(tool, ".sh")
+	}
+	return "/opt/kafka/bin/" + tool
+}
+
+// createTopic creates a fresh topic. Topic names are unique per test, so
+// --if-not-exists is not needed, and the Kafka 2.4 tool refuses it together
+// with --bootstrap-server.
 func createTopic(t *testing.T, container, topic string, parts, rf int) {
-	kafkaTool(t, container, "", "kafka-topics.sh", "--create", "--if-not-exists", "--topic", topic,
+	kafkaTool(t, container, "", "kafka-topics.sh", "--create", "--topic", topic,
 		"--partitions", fmt.Sprint(parts), "--replication-factor", fmt.Sprint(rf))
 }
 
@@ -78,7 +88,9 @@ func produce(t *testing.T, container, topic, prefix string, n int) []string {
 }
 
 func uniq(t *testing.T) string {
-	return fmt.Sprintf("%s-%d", strings.ToLower(t.Name()), time.Now().UnixNano())
+	// Subtest names contain '/', which topic names may not.
+	name := strings.NewReplacer("/", "-").Replace(strings.ToLower(t.Name()))
+	return fmt.Sprintf("%s-%d", name, time.Now().UnixNano())
 }
 
 type sink struct {
@@ -91,6 +103,19 @@ func (s *sink) Handle(ctx context.Context, r kago.Record) error {
 	s.seen[string(r.Value)]++
 	s.mu.Unlock()
 	return nil
+}
+
+// count and get read the sink under its lock: workers write it concurrently.
+func (s *sink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.seen)
+}
+
+func (s *sink) get(v string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seen[v]
 }
 
 func (s *sink) covers(vals []string) bool {
@@ -213,10 +238,8 @@ func TestSingleResumeFromSavedOffsets(t *testing.T) {
 	s2 := &sink{seen: map[string]int{}}
 	start(t, "g-"+topic, topic, s2, nil)
 	eventually(t, 60*time.Second, "second run", func() bool { return s2.covers(second) })
-	s2.mu.Lock()
-	defer s2.mu.Unlock()
 	for _, v := range first {
-		if s2.seen[v] > 0 {
+		if s2.get(v) > 0 {
 			t.Fatalf("%s re-read after a clean restart", v)
 		}
 	}
@@ -228,16 +251,16 @@ func TestSingleResetAfterDeletedData(t *testing.T) {
 	produce(t, single, topic, "old", 20)
 	s := &sink{seen: map[string]int{}}
 	r := start(t, "g-"+topic, topic, s, nil)
-	eventually(t, 60*time.Second, "old records", func() bool { return len(s.seen) == 20 })
+	eventually(t, 60*time.Second, "old records", func() bool { return s.count() == 20 })
 	r.stop(t)
 	produce(t, single, topic, "gone", 20)
 	json := fmt.Sprintf(`{"partitions":[{"topic":"%s","partition":0,"offset":40}],"version":1}`, topic)
-	docker(t, json, "exec", "-i", single, "sh", "-c", "cat > /tmp/del.json && /opt/kafka/bin/kafka-delete-records.sh --bootstrap-server localhost:9092 --offset-json-file /tmp/del.json")
+	docker(t, json, "exec", "-i", single, "sh", "-c", "cat > /tmp/del.json && "+toolPath("kafka-delete-records.sh")+" --bootstrap-server localhost:9092 --offset-json-file /tmp/del.json")
 	fresh := produce(t, single, topic, "new", 5)
 	s2 := &sink{seen: map[string]int{}}
 	r2 := start(t, "g-"+topic, topic, s2, nil)
 	eventually(t, 60*time.Second, "reset to log start", func() bool { return s2.covers(fresh) && r2.saw(kago.OffsetReset) })
-	if s2.seen["gone-0"] > 0 {
+	if s2.get("gone-0") > 0 {
 		t.Fatal("deleted records must not be delivered")
 	}
 }
@@ -254,7 +277,7 @@ func TestSingleRestart(t *testing.T) {
 	docker(t, "", "restart", single)
 	eventually(t, 90*time.Second, "outage reported", func() bool { return r.saw(kago.BrokerDown) || r.saw(kago.CoordinatorLost) })
 	eventually(t, 120*time.Second, "broker back", func() bool {
-		return exec.Command("docker", "exec", single, "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list").Run() == nil
+		return exec.Command("docker", "exec", single, toolPath("kafka-topics.sh"), "--bootstrap-server", "localhost:9092", "--list").Run() == nil
 	})
 	after := produce(t, single, topic, "after", 100)
 	eventually(t, 120*time.Second, "after restart", func() bool { return s.covers(after) })
@@ -312,7 +335,11 @@ func TestThreeKillLeader(t *testing.T) {
 	if victim < 0 {
 		t.Skip("every partition led by the coordinator")
 	}
-	docker(t, "", "stop", containerOf(victim))
+	// docker kill is a crash: the broker's sockets die and its leaderships
+	// stay in metadata until the controller fences it, so the fetcher's
+	// connection fails and BrokerDown is due. (docker stop is a controlled
+	// shutdown, covered by TestThreeStopLeaderGracefully.)
+	docker(t, "", "kill", containerOf(victim))
 	t.Cleanup(func() { exec.Command("docker", "start", containerOf(victim)).Run() })
 	alive := containerOf(coord)
 	after := produce(t, alive, topic, "b", 120)
@@ -320,6 +347,35 @@ func TestThreeKillLeader(t *testing.T) {
 	if !r.saw(kago.BrokerDown) {
 		t.Fatal("BrokerDown not reported")
 	}
+}
+
+// TestThreeStopLeaderGracefully: a controlled shutdown moves leadership away
+// before the broker closes its sockets. kago follows the leaders with no
+// loss; whether BrokerDown fires depends on timing, so it is not asserted.
+func TestThreeStopLeaderGracefully(t *testing.T) {
+	topic := uniq(t)
+	createTopic(t, containerOf(1), topic, 6, 3)
+	before := produce(t, containerOf(1), topic, "a", 120)
+	s := &sink{seen: map[string]int{}}
+	r := start(t, "g-"+topic, topic, s, nil)
+	eventually(t, 60*time.Second, "before", func() bool { return s.covers(before) })
+	cl, snap := snapshot(t, topic)
+	coord := coordinatorOf(t, cl, "g-"+topic)
+	victim := int32(-1)
+	for _, l := range snap.Leaders {
+		if l.ID != coord && l.ID >= 0 {
+			victim = l.ID
+			break
+		}
+	}
+	if victim < 0 {
+		t.Skip("every partition led by the coordinator")
+	}
+	docker(t, "", "stop", containerOf(victim))
+	t.Cleanup(func() { exec.Command("docker", "start", containerOf(victim)).Run() })
+	after := produce(t, containerOf(coord), topic, "b", 120)
+	eventually(t, 120*time.Second, "after graceful leader move", func() bool { return s.covers(after) })
+	eventually(t, 60*time.Second, "healthy", func() bool { return r.c.Health().State == kago.Healthy })
 }
 
 func TestThreeStopCoordinator(t *testing.T) {
@@ -340,18 +396,69 @@ func TestThreeStopCoordinator(t *testing.T) {
 }
 
 func TestThreeBrokerReturns(t *testing.T) {
+	// Earlier tests stop or kill brokers and start them again only at their
+	// cleanup. A topic created while broker 3 is still rejoining gets no
+	// leaders on it, and killing a broker that leads none of kago's
+	// partitions rightly reports nothing. So wait for all three first.
+	eventually(t, 120*time.Second, "three brokers registered", func() bool {
+		cl := cluster.New(cluster.Options{Seeds: brokers()})
+		cl.Start(context.Background())
+		defer cl.Close()
+		select {
+		case <-cl.Ready():
+		case <-time.After(10 * time.Second):
+			return false
+		}
+		return len(cl.Snapshot().Brokers) == 3
+	})
 	topic := uniq(t)
 	createTopic(t, containerOf(1), topic, 6, 3)
+	_, snap := snapshot(t, topic)
+	leads := 0
+	for _, l := range snap.Leaders {
+		if l.ID == 3 {
+			leads++
+		}
+	}
+	if leads == 0 {
+		t.Fatalf("broker 3 leads none of %s's partitions: %v", topic, snap.Leaders)
+	}
 	s := &sink{seen: map[string]int{}}
 	r := start(t, "g-"+topic, topic, s, nil)
 	eventually(t, 60*time.Second, "stable", func() bool { return r.c.Health().State == kago.Healthy })
-	docker(t, "", "stop", containerOf(3))
+	docker(t, "", "kill", containerOf(3)) // a crash, so the outage is visible (see TestThreeKillLeader)
 	eventually(t, 120*time.Second, "down seen", func() bool { return r.saw(kago.BrokerDown) || r.c.Health().State != kago.Healthy })
 	docker(t, "", "start", containerOf(3))
-	kafkaTool(t, containerOf(1), "", "kafka-leader-election.sh", "--election-type", "preferred", "--all-topic-partitions")
+	eventually(t, 120*time.Second, "broker 3 back", func() bool {
+		return exec.Command("docker", "exec", containerOf(3), "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list").Run() == nil
+	})
+	// Broker 3 rejoins as a follower; it can lead again only once it is back
+	// in sync, so retry the preferred election until it takes.
+	eventually(t, 120*time.Second, "preferred leaders restored", func() bool {
+		cmd := exec.Command("docker", "exec", containerOf(1), "/opt/kafka/bin/kafka-leader-election.sh",
+			"--bootstrap-server", "localhost:9092", "--election-type", "preferred", "--all-topic-partitions")
+		_ = cmd.Run()
+		cl := cluster.New(cluster.Options{Seeds: brokers(), Topics: []string{topic}})
+		cl.Start(context.Background())
+		defer cl.Close()
+		select {
+		case <-cl.Ready():
+		case <-time.After(10 * time.Second):
+			return false
+		}
+		for _, l := range cl.Snapshot().Leaders {
+			if l.ID == 3 {
+				return true
+			}
+		}
+		return false
+	})
 	vals := produce(t, containerOf(1), topic, "v", 120)
 	eventually(t, 120*time.Second, "consumed after the broker returned", func() bool { return s.covers(vals) })
 	eventually(t, 120*time.Second, "healthy", func() bool { return r.c.Health().State == kago.Healthy })
+	if r.saw(kago.BrokerDown) {
+		eventually(t, 60*time.Second, "BrokerUp after BrokerDown", func() bool { return r.saw(kago.BrokerUp) })
+	}
 }
 
 func TestThreeTwoMembersAtLeastOnce(t *testing.T) {

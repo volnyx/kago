@@ -1,0 +1,6 @@
+.git
+bench/results
+test-results
+integration/certs
+**/*.test
+**/*.out

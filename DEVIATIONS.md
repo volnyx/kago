@@ -149,7 +149,7 @@ Numbers are stable across iterations; gaps are resolved entries.
 - **Code does:** draws uniformly from [Min/2, cap] instead of [0, cap].
 - **Why:** a zero delay turns a retry loop into a spin.
 
-## 17. Real-broker tests were written but not run
+## 17. Real-broker tests: first run on 2026-12-10
 
 - **Section:** Testing, real brokers; Protocol layer, broker matrix.
 - **Code does:** `integration/` (`//go:build integration`) with the doc's
@@ -164,9 +164,30 @@ Numbers are stable across iterations; gaps are resolved entries.
     three-broker suites with `KAFKA_IMAGE=apache/kafka:3.9.1`, `4.0.0` and
     `4.4.0` (the latest 4.x release, 2026-10-22).
   - `integration-sasl` (4.0) as before.
-- **Not run:** this environment has no Docker daemon. The compose files and
-  `make -n` were checked, the tests compile (`go vet -tags integration`), and
-  the image tags were not pulled, so a tag typo would only show on first run.
+- **Run:** `scripts/real-tests.sh` (the same steps as `make
+  integration-matrix`, plus the unit suite) on macOS arm64, Go 1.27.5, Docker
+  on OrbStack. 2026-12-10, log `test-results/real-20261210-222448.log`:
+  unit, 2.4, 3.9, 4.0, 4.4 and sasl all pass, 39 tests, none skipped. The 2.4
+  images are amd64-only and run under emulation (`platform: linux/amd64`).
+  Every consumption scenario delivered every record on every version.
+- **Fixed on the way, all in the tests or their setup, none in kago:**
+  - The SASL compose file follows the `apache/kafka` image's keystore layout
+    (`/etc/kafka/secrets`, password files, `KAFKA_OPTS`).
+  - The kill tests use `docker kill`. `docker stop` is a controlled shutdown
+    that moves leaders first, so no BrokerDown is due. A graceful case,
+    `TestThreeStopLeaderGracefully`, was added.
+  - Three test bugs: a self-deadlock on the sink's lock in
+    `TestSingleResumeFromSavedOffsets`; subtest names with `/` used as topic
+    names; and the 2.4 tools, which refuse `--if-not-exists` with
+    `--bootstrap-server` and live outside `/opt/kafka/bin`.
+  - `TestThreeBrokerReturns` waits for all three brokers before it creates
+    its topic. Earlier tests restart brokers only at cleanup, so broker 3
+    could lead none of the topic's partitions. Killing it then rightly
+    reported nothing; see the open BrokerDown-semantics question.
+- **Seen, not failing:** on a fresh group, JoinGroup gets NOT_COORDINATOR
+  2–3 times while `__consumer_offsets` is created. Each time kago logs "group
+  coordinator lost" and flips Health for a moment (the open startup-noise
+  question).
 
 ## 18. Snappy, LZ4 and Zstd are not decoded yet (expected gap)
 

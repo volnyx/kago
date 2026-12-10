@@ -10,7 +10,7 @@ services:
     container_name: kago-kafka-sasl
     ports: ["9094:9094"]
     volumes:
-      - ./integration/certs:/etc/kafka/certs:ro
+      - ./integration/certs:/etc/kafka/secrets:ro
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -25,10 +25,15 @@ services:
       # "_" to "__" and "-" to "___" in property names)
       KAFKA_LISTENER_NAME_SASL__SSL_SCRAM___SHA___512_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
       KAFKA_LISTENER_NAME_SASL__SSL_PLAIN_SASL_JAAS_CONFIG: org.apache.kafka.common.security.plain.PlainLoginModule required user_kago="kago-secret";
+      # The image's start script requires SSL material under
+      # /etc/kafka/secrets, named by these variables (passwords come from
+      # credential files), and KAFKA_OPTS to be set whenever a SASL_
+      # listener is advertised. gen-certs.sh writes all three files.
       KAFKA_SSL_KEYSTORE_TYPE: PKCS12
-      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/broker.p12
-      KAFKA_SSL_KEYSTORE_PASSWORD: kago-test
-      KAFKA_SSL_KEY_PASSWORD: kago-test
+      KAFKA_SSL_KEYSTORE_FILENAME: broker.p12
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: broker.creds
+      KAFKA_SSL_KEY_CREDENTIALS: broker.creds
+      KAFKA_OPTS: -Djava.security.auth.login.config=/etc/kafka/secrets/jaas.conf
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1

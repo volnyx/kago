@@ -16,5 +16,13 @@ openssl x509 -req -in broker.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 
 	-extfile ext.cnf -out broker.pem 2>/dev/null
 openssl pkcs12 -export -in broker.pem -inkey broker.key -certfile ca.pem \
 	-name broker -passout "pass:$pass" -out broker.p12
-chmod 644 broker.p12 ca.pem
+printf '%s' "$pass" > broker.creds
+# Listener-scoped JAAS settings in docker-compose.sasl.yml take precedence;
+# this file exists because the image insists on KAFKA_OPTS for SASL.
+cat > jaas.conf <<'JAAS'
+KafkaServer {
+  org.apache.kafka.common.security.plain.PlainLoginModule required user_kago="kago-secret";
+};
+JAAS
+chmod 644 broker.p12 ca.pem broker.creds jaas.conf
 echo "wrote $dir/ca.pem and $dir/broker.p12"

@@ -7,11 +7,13 @@
 services:
   zookeeper:
     image: confluentinc/cp-zookeeper:5.4.10
+    platform: linux/amd64 # no arm64 build; runs under emulation on Apple silicon
     container_name: kago-zookeeper
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
   kafka:
     image: confluentinc/cp-kafka:5.4.10
+    platform: linux/amd64
     container_name: kago-kafka
     depends_on: [zookeeper]
     ports: ["9092:9092"]
