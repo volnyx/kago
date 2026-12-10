@@ -127,7 +127,8 @@ func (k *coordinator) do(ctx context.Context, req wire.Request, resp wire.Messag
 // brokerStore is the default OffsetStore: OffsetFetch and OffsetCommit on the
 // coordinator, commits fenced by generation and member ID.
 type brokerStore struct {
-	k *coordinator
+	k          *coordinator
+	instanceID *string // static membership: sent with every OffsetCommit
 }
 
 func codeErr(ec wire.ErrorCode, op string) error {
@@ -175,13 +176,24 @@ func (s *brokerStore) Load(ctx context.Context, tps []kt.TopicPartition) (map[kt
 }
 
 func (s *brokerStore) Save(ctx context.Context, gen kt.Generation, offsets map[kt.TopicPartition]int64) error {
+	return s.SaveEpochs(ctx, gen, offsets, nil)
+}
+
+// SaveEpochs is Save that also sends each offset's committed_leader_epoch
+// (the leader epoch of the batch holding the last processed record), which
+// later truncation detection needs. A missing epoch is sent as -1.
+func (s *brokerStore) SaveEpochs(ctx context.Context, gen kt.Generation, offsets map[kt.TopicPartition]int64, epochs map[kt.TopicPartition]int32) error {
 	if len(offsets) == 0 {
 		return nil
 	}
-	req := &wire.OffsetCommitRequest{GroupID: s.k.group, GenerationID: gen.ID, MemberID: gen.MemberID}
+	req := &wire.OffsetCommitRequest{GroupID: s.k.group, GenerationID: gen.ID, MemberID: gen.MemberID, GroupInstanceID: s.instanceID}
 	byTopic := map[string][]wire.OffsetCommitPartition{}
 	for tp, off := range offsets {
-		byTopic[tp.Topic] = append(byTopic[tp.Topic], wire.OffsetCommitPartition{Partition: tp.Partition, Offset: off, LeaderEpoch: -1})
+		epoch, ok := epochs[tp]
+		if !ok {
+			epoch = -1
+		}
+		byTopic[tp.Topic] = append(byTopic[tp.Topic], wire.OffsetCommitPartition{Partition: tp.Partition, Offset: off, LeaderEpoch: epoch})
 	}
 	for t, ps := range byTopic {
 		req.Topics = append(req.Topics, wire.OffsetCommitTopic{Name: t, Partitions: ps})

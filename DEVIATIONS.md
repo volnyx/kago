@@ -1,38 +1,23 @@
-# Deviations from the design doc (rev 81)
+# Deviations from the design doc (rev 94)
 
-Each entry gives the doc section, what the doc says, what the code does, and why.
-Entries marked **doc should change** need a doc decision before the next
-iteration. Entries 1–17 come from iteration 1 (rev 45); the user has not decided
-them yet, so they are kept unless rev 81 changed their section. Entries 18–25
-are new in iteration 2.
+Each entry gives the doc section, what the doc says, what the code does, and
+why. Entries marked **doc should change** or **doc decision** need a decision
+before the next iteration; the rest record how the code reads the doc.
+Numbers are stable across iterations; gaps are resolved entries.
 
-**Resolved by rev 81:** the old entry 10 (`Retry` middleware semantics) is gone,
-because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
-`Backoff` and `OnHandlerError`, implemented as the doc describes.
-
-## 1. Partition assignment is not user-replaceable (doc should change)
-
-- **Section:** Summary and scope.
-- **Doc says:** users can replace "partition assignment" along with offset
-  storage, decoding, codecs and connections.
-- **Code does:** the `Assignor` interface now has exactly the doc's shape
-  (`Name()`, `Assign(members, partitions map[string][]int32)
-  map[string][]TopicPartition`, `internal/group/assign.go`), but rev 81's
-  Public API still exposes no hook to supply one.
-- **Why:** the doc's Public API section defines no assignor field, and the
-  per-member metadata problem (entry 2) would need solving first. Either add a
-  `Config.Assignor` or drop "partition assignment" from the summary.
-
-## 2. The group leader only knows partition counts for its own topics (doc should change)
-
-- **Section:** Consumer group protocol, Sync step.
-- **Doc says:** the leader runs the assignor over every member's subscription.
-- **Code does:** the leader's metadata covers only `Config.Topics`. If members
-  of one group subscribe different topics, the leader assigns nothing for
-  topics it does not subscribe to.
-- **Why:** keeps metadata scoped to the consumer's own topics. The fix is to
-  refresh metadata for the union of subscribed topics before assigning; note
-  it in the doc as a limitation or add it.
+**Resolved by rev 94 and this build:**
+- old 1 (no public assignor): `Config.Assignor`, `Assignor`, `GroupMember`
+  with `Owned`, `kago.Range()`.
+- old 2 (leader knows only its own topics): the leader looks up every
+  member's topics; `TestMixedSubscriptionsAllAssigned` (eager and
+  cooperative), `TestSingleSharedGroupTwoTopics`.
+- old 4 (memory bound soft by one batch): the doc now says the overshoot is
+  at most one response.
+- old 8 (`Event.Broker`): in the doc.
+- rev-81 draft R4 (fatal "batch exceeds limit"): replaced by streaming
+  decompression (entries 27, 34).
+- draft S2 (`Health.Lag`, `TotalLag`, `BufferedBytes`): removed from `Health`;
+  lag and buffered bytes are metrics.
 
 ## 3. Fetch `max_bytes` is the budget reservation, not `FetchMaxBytes` (doc should change)
 
@@ -42,18 +27,6 @@ because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
   `PartitionMaxBytes`, bytes granted by the budget).
 - **Why:** otherwise a broker could legally return up to 50 MiB more than the
   budget holds, and the `MaxBufferedBytes` bound would not hold.
-
-## 4. The memory bound is soft by one batch per response (doc should change)
-
-- **Section:** Fetch pipeline, memory and fairness.
-- **Doc says:** memory is "bounded by `MaxBufferedBytes`".
-- **Code does:** reserves before the request and counts what actually arrived
-  afterwards. Kafka always returns the first batch even when it exceeds the
-  limit, and gzip batches are counted at their decompressed size, so the
-  overshoot is charged to the budget after the fact (`Budget.Force`).
-- **Why:** the overshoot can't be known before the response arrives. Usage
-  returns under the cap once workers drain. The doc should say "bounded by
-  `MaxBufferedBytes` plus at most one oversized batch per fetcher".
 
 ## 5. Budget bytes return when a batch reaches a worker
 
@@ -88,33 +61,26 @@ because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
 - **Why:** this lets a fetcher abandon a long poll as soon as a partition is
   moved or revoked. The doc's count could say "long-lived".
 
-## 8. `Event` has an extra `Broker` field (doc should change)
-
-- **Section:** Public API, Health and events.
-- **Code does:** `Event.Broker int32` holds the node ID for `BrokerDown` and
-  `BrokerUp`, and -1 otherwise.
-- **Why:** without it, a `BrokerUp` event can't say which broker returned.
-
 ## 9. Public symbols the doc does not list (doc should change)
 
 - **Section:** Public API.
 - **Code adds:**
-  - `TopicPartition`, `Header`, `Generation`.
-  - The `State` and `EventKind` constants.
+  - `TopicPartition`, `Header`, `Generation`; the `State` and `EventKind`
+    constants; `CreateTime`/`LogAppendTime` (values of the doc's
+    `TimestampType`); `AtLeastOnce`/`AtMostOnce` and `Periodic`/`Instant`
+    (values of `Delivery` and `CommitMode`, with `String` methods).
   - Sentinels `ErrTopicAuthorization`, `ErrGroupAuthorization`,
-    `ErrInvalidGroupID`, `ErrUnsupportedVersion`, `ErrCorruptMessage`, and new
-    in iteration 2 `ErrSASLAuthentication`, `ErrSASLMechanism` and
-    `ErrUnsupportedCodec`.
+    `ErrInvalidGroupID`, `ErrUnsupportedVersion`, `ErrCorruptMessage`,
+    `ErrSASLAuthentication`, `ErrSASLMechanism`, `ErrFencedInstanceID` (named
+    by the doc's error table) and `ErrUnsupportedCodec`.
   - `HandlerError` (wraps a handler failure with partition and offset) and
     `DecodeError` (wraps a `Decoder` failure).
   - `Codec`, `RegisterCodec(id int8, c Codec)` and the codec IDs `CodecGzip`,
-    `CodecSnappy`, `CodecLZ4`, `CodecZstd`: the public side of the doc's
-    "a Codec registry can replace any of them".
+    `CodecSnappy`, `CodecLZ4`, `CodecZstd`: the public side of "a Codec
+    registry can replace any of them" (shape: entry 27).
+  - `Range()` is in the doc; `WithPartitionAttr` is new (entry 29).
 - **Why:** each is needed to use the listed API (types it references, errors
-  it returns, `errors.Is` targets for the fatal SASL codes) or to deliver a doc
-  promise (replaceable codecs).
-
-## 10. (removed: resolved by rev 81, see above)
+  it returns, `errors.Is` targets) or to deliver a doc promise.
 
 ## 11. What exactly "Unavailable" means
 
@@ -152,14 +118,13 @@ because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
 
 ## 14. Golden fixtures are hand-built, not captured
 
-- **Section:** Testing, codec.
-- **Doc says:** hex fixtures captured from real traffic.
+- **Section:** Testing, codec ("golden-byte tests for every request; ...
+  golden Snappy (xerial), LZ4 and Zstd batches").
 - **Code does:** builds the expected bytes field by field from the protocol
   guide's layouts in an encoder-independent helper (`internal/wire/wire_test.go`).
 - **Why:** no broker or Wireshark capture is available in this environment.
-  Captured fixtures should be added when the real-broker tests run. The same
-  applies to rev 81's "Golden Snappy (xerial), LZ4 and Zstd batches captured
-  from a real broker" (see also entry 18).
+  Captured fixtures should be added when the real-broker tests run. Golden
+  Snappy, LZ4 and Zstd batches wait for their libraries (entry 18).
 - **Iteration 2:** the two SASL requests are covered the same way, and the
   SCRAM implementation is checked byte for byte against the RFC 5802
   (SHA-1) and RFC 7677 (SHA-256) example exchanges, client and server side.
@@ -172,8 +137,11 @@ because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
   against the remaining bytes before `make`) and proven by
   `TestArrayLenRejectsHugeCount` with `runtime.MemStats`.
 - **Why:** measuring allocation per fuzz input stops the world and slows
-  fuzzing by orders of magnitude. The new `FuzzFlexible` target follows the
-  same rule and also asserts no decoded field is longer than its input.
+  fuzzing by orders of magnitude. `FuzzFlexible` also asserts no decoded
+  field is longer than its input. `FuzzStreamDecoder` (new) checks arbitrary
+  bytes under tiny limits, and that a valid batch read in pieces under any
+  `MaxBatchBytes` yields exactly the records of one full read; the
+  decompression-bomb memory bound is `TestStreamBombStaysWithinMemory`.
 
 ## 16. Backoff jitter has a floor
 
@@ -183,32 +151,40 @@ because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
 
 ## 17. Real-broker tests were written but not run
 
-- **Section:** Testing, real brokers.
-- **Code does:** `integration/` (`//go:build integration`),
-  `docker-compose.yml`, `docker-compose.3.yml`, `docker-compose.sasl.yml`
-  (SASL_SSL listener, certificates from `integration/gen-certs.sh`) and
-  `make integration` / `integration-3` / `integration-sasl` are all in place.
-  The tests compile and the certificate script and compose files were checked
-  here, but this environment has no Docker daemon, so they have never run
-  against a broker.
+- **Section:** Testing, real brokers; Protocol layer, broker matrix.
+- **Code does:** `integration/` (`//go:build integration`) with the doc's
+  cases plus `TestSingleSharedGroupTwoTopics` (two topics sharing a group).
+  The broker matrix is `make integration-matrix`:
+  - `integration-2.4`: `docker-compose.2.4.yml`, Confluent Platform 5.4.10
+    images (Apache Kafka 2.4.1 with ZooKeeper), because the `apache/kafka`
+    images start at 3.7. Their tools live in `/usr/bin` without `.sh`, and
+    the 2.4 console producer still takes `--broker-list`;
+    `KAGO_LEGACY_TOOLS=1` switches the test helper. Single-broker tests only.
+  - `integration-3.9`, `integration-4.0`, `integration-4.4`: the single- and
+    three-broker suites with `KAFKA_IMAGE=apache/kafka:3.9.1`, `4.0.0` and
+    `4.4.0` (the latest 4.x release, 2026-10-22).
+  - `integration-sasl` (4.0) as before.
+- **Not run:** this environment has no Docker daemon. The compose files and
+  `make -n` were checked, the tests compile (`go vet -tags integration`), and
+  the image tags were not pulled, so a tag typo would only show on first run.
 
 ## 18. Snappy, LZ4 and Zstd are not decoded yet (expected gap)
 
 - **Section:** Summary goals; RecordBatch v2 decoding; Key trade-offs,
-  Compression.
+  Compression; Milestones ("once packages can be installed").
 - **Doc says:** all four codecs are built in; Snappy (xerial framing) and LZ4
   via `klauspost/compress` and `pierrec/lz4`, Zstd via `klauspost/compress`.
-- **Code does:** gzip is built in (`internal/wire/codec_gzip.go`). Snappy, LZ4
-  and Zstd each have their own file (`codec_snappy.go`, `codec_lz4.go`,
-  `codec_zstd.go`) registered as built-ins, whose `Decompress` returns
-  `ErrUnsupportedCodec` naming the missing module. `Run` stops with an error
-  that `errors.Is(err, kago.ErrUnsupportedCodec)`. `RegisterCodec` replaces any
-  built-in (tested with a Snappy-ID batch and a test codec).
-- **Why:** this environment has no network, so the two modules cannot be
-  downloaded, and hand-writing the decompressors was ruled out. Adding the
-  modules is confined to those three files plus `go.mod`.
-- **Not a doc change:** the doc is right; this is the one known gap of the
-  build.
+- **Code does:** gzip is built in and streamed (`internal/wire/codec_gzip.go`).
+  Snappy, LZ4 and Zstd each have their own file (`codec_snappy.go`,
+  `codec_lz4.go`, `codec_zstd.go`) registered as built-ins, whose `NewReader`
+  returns `ErrUnsupportedCodec` naming the missing module. `Run` stops with an
+  error that `errors.Is(err, kago.ErrUnsupportedCodec)`. `RegisterCodec`
+  replaces any built-in (tested with a Snappy-ID batch and a test codec).
+- **Why:** this environment has no network, so the modules cannot be
+  downloaded, and hand-writing the decompressors was ruled out. Adding them is
+  confined to those three files plus `go.mod`; each library offers a streaming
+  reader, which is what `Codec.NewReader` needs.
+- **Not a doc change:** the doc already lists this as pending.
 
 ## 19. TLS failures are retriable, not fatal (doc should change)
 
@@ -296,14 +272,142 @@ because rev 81 removed `Retry`; retries are now `Config.RetryAttempts`,
   of a half-finished record. With `MaxWorkers` set, a long `Backoff` should be
   sized with this in mind; the doc should say so.
 
-
-## 26. SASL mechanisms live in their own package
+## 26. Packages the doc's table does not list (doc should change)
 
 - **Section:** Architecture overview, package table.
-- **Doc says:** `internal/conn` covers "Framing, pipelining, timeouts, TLS,
-  SASL".
-- **Code does:** `internal/conn` runs the TLS and SASL handshakes and
-  re-authentication; the mechanisms themselves (PLAIN, SCRAM client, and the
-  SCRAM server the fake cluster uses) are in `internal/sasl`.
-- **Why:** the fake cluster needs the SCRAM server side, which does not belong
-  in the connection package. The doc's table could list `internal/sasl`.
+- **Doc lists:** `kago`, `internal/work`, `group`, `fetch`, `cluster`,
+  `conn`, `wire`, and the CLIs.
+- **Code adds:** `internal/sasl` (PLAIN and SCRAM, plus the SCRAM server the
+  fake cluster needs; the doc puts SASL under `internal/conn`, which runs the
+  handshake), `internal/obs` (the metrics interface, no-op default and
+  instruments), `internal/status` (health and events), `internal/kt` (value
+  types shared with the public package), `internal/backoff` and
+  `internal/kfake` (tests only). None starts goroutines of its own except
+  `kfake`.
+
+## 27. `Codec` is a streaming interface (doc decision)
+
+- **Section:** RecordBatch decoding (streamed decompression); Public API.
+- **Doc says:** decompression is streamed record by record; "a Codec registry
+  can replace any of them". It does not give the `Codec` shape.
+- **Code does:** `type Codec interface { NewReader(src []byte) (io.Reader,
+  error) }`. The decoder reads the stream through a 32 KiB `bufio.Reader`,
+  peeks each record's first 21 bytes for its offset, discards records below
+  the fetch position without keeping them, copies kept records into shared
+  64 KiB arena chunks, and stops at a record boundary at `MaxBatchBytes`
+  (`wire.DecodeRecords`, `Limits`). The rev-81 `Decompress`/`LimitedCodec`
+  pair and the fatal `ErrBatchTooLarge` path are gone.
+- **Decision needed:** confirm this shape for the public `Codec`.
+
+## 28. One extra instrument, `kago.record.age` (doc decision)
+
+- **Section:** Observability, metrics.
+- **Doc says:** "Records with a zero timestamp are skipped in latency
+  metrics", but none of the named instruments uses record timestamps.
+- **Code does:** adds `kago.record.age` (seconds from the record's timestamp
+  to its handoff), recorded only for non-zero timestamps. Also, the doc names
+  `messaging.client.operation.duration` without saying which operations: kago
+  records each Fetch round trip with `messaging.operation.name=fetch`; offset
+  saves go to `kago.commit.duration`. Names follow OTel semconv v1.27.0.
+- **Decision needed:** keep the age histogram (and its name), or drop the
+  zero-timestamp rule.
+
+## 29. How the partition attribute is opted into (doc decision)
+
+- **Section:** Observability, cardinality.
+- **Doc says:** the partition attribute is opt-in; `Config` has only
+  `Metrics`.
+- **Code does:** `kago.WithPartitionAttr(m)` wraps a `Metrics` so
+  per-partition instruments carry `messaging.destination.partition.id`
+  (internally an optional `PartitionAttr() bool` method). Without it,
+  `kago.consumer.lag` is one gauge: the sum over the consumer's partitions.
+  Lag and `kago.buffer.bytes` are sampled every second.
+- **Decision needed:** confirm the opt-in mechanism.
+
+## 30. `OnAssigned` and `OnRevoked` are incremental (doc should say)
+
+- **Section:** Consumer group protocol, Rebalance; Config.
+- **Doc says:** revoking a partition ends with `OnRevoked`; it does not say
+  what the callbacks receive under cooperative rebalancing.
+- **Code does:** like the Java client's cooperative callbacks, `OnAssigned`
+  gets only newly added partitions and `OnRevoked` only the ones given up; a
+  partition that stays is reported in neither. Eager range reports
+  everything. A `Rebalanced` event carries the full owned set after each join.
+
+## 31. Which assignors run cooperatively (doc decision)
+
+- **Section:** Consumer group protocol (membership "runs eager or cooperative
+  depending on the assignor"); Public API, `Assignor`.
+- **Code does:** only `kago.Range()` runs the eager protocol; the default and
+  every custom `Assignor` run cooperatively. The leader applies the protocol
+  generically after the assignor: a partition a member other than its new
+  owner still claims (subscription v1 owned partitions) is withheld for the
+  round (`group.withhold`), so a custom assignor can never cause double
+  ownership. An invalid plan falls back to cooperative-sticky (range for an
+  eager group).
+- **Decision needed:** whether a custom assignor should be able to ask for the
+  eager protocol (for example an optional `Eager() bool` method, which the
+  internal `Range` already has).
+
+## 32. Self-fencing also covers a slow cooperative rejoin
+
+- **Section:** Failure scenarios, a member is cut off from its coordinator.
+- **Doc says:** no successful heartbeat for `SessionTimeout` means the member
+  fences itself.
+- **Code does:** the same rule while rejoining: a cooperative member keeps
+  processing during JoinGroup/SyncGroup, so if a rejoin has not completed
+  within `SessionTimeout` of the last successful heartbeat or join, it emits
+  `MembershipLost`, releases everything without committing and rejoins as a
+  new member. A completed JoinGroup counts as contact.
+- **Why:** without it a member that cannot reach its coordinator during a
+  rebalance would keep processing as a zombie.
+
+## 33. Instant commit failures and the periodic ticker
+
+- **Section:** Offsets and delivery semantics.
+- **Doc says:** Instant saves after each batch (at-least-once) or before
+  handing out a batch (at-most-once), blocking only that partition's worker.
+- **Code does:** a failed Instant save is retried on that partition's worker
+  with the shared backoff until it succeeds, the partition is revoked, or the
+  error is fatal (then `Run` returns it); the first failure warns, later ones
+  log at debug. The `CommitInterval` ticker is off in Instant mode; revoke and
+  shutdown still save. A save during a rebalance gets `ILLEGAL_GENERATION` and
+  succeeds once the partition's new generation is known (cooperative members
+  keep it).
+
+## 34. Size accounting details for `MaxBatchBytes`
+
+- **Section:** RecordBatch decoding; Fetch byte limits table.
+- **Code does:** `MaxBatchBytes` counts each record's encoded length (the
+  length prefix's value), across all batches of one partition in one
+  response; one record is always delivered even if larger. A kept record
+  larger than `MaxBufferedBytes` is the only decoding error
+  (`ErrRecordTooLarge`, message names `MaxBufferedBytes`), checked from the
+  length prefix before anything is allocated. Records of an uncompressed batch
+  alias the fetch buffer, so the budget is charged the whole batch. The
+  default is 32 MiB, clamped to `MaxBufferedBytes` when that is smaller, as
+  `MaxBufferedPerPartition` is.
+
+## 35. The fake cluster checks cooperative ownership
+
+- **Section:** Testing, fake cluster ("a coordinator with ... cooperative
+  semantics").
+- **Code does:** kfake carries subscription and assignment bytes like a real
+  coordinator (the cooperative protocol is client-side) and additionally
+  records a violation whenever a generation's assignment gives a partition to
+  one member while another member's subscription still claims it, or assigns
+  it twice (`Cluster.Violations`, `Cluster.Protocol`). `TestChaos` and the
+  cooperative tests assert none. Unlike a real broker, any JoinGroup from a
+  known member starts a rebalance, even with unchanged metadata; kago only
+  rejoins when it must, so this changes nothing observable.
+
+## 36. `kago-tail` takes exactly one topic
+
+- **Section:** Demo CLIs.
+- **Code does:** `kago-tail [flags] topic`, following `Config.Topic`; it
+  logs to a discard logger unless `-v`.
+
+## Progress note
+
+All eight "This version" items are implemented. Item 7 (LZ4, Snappy, Zstd
+through their libraries) remains the one expected gap (entry 18).

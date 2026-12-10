@@ -73,7 +73,7 @@ func BenchmarkEndToEnd(b *testing.B) {
 	total := int64(perPart * parts)
 	var got atomic.Int64
 	done := make(chan struct{})
-	c, err := New(Config{Brokers: f.Addrs(), GroupID: "bench", Topics: []string{"orders"}, FetchMaxWait: 10 * time.Millisecond},
+	c, err := New(Config{Brokers: f.Addrs(), GroupID: "bench", Topic: "orders", FetchMaxWait: 10 * time.Millisecond, Logger: quiet},
 		HandlerFunc(func(ctx context.Context, r Record) error {
 			if got.Add(1) == total {
 				close(done)

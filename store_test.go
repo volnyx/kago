@@ -142,7 +142,8 @@ func TestOffsetStoreSavesOnRevokeAndShutdownWithGenerationFencing(t *testing.T) 
 	store.mu.Lock()
 	first := store.saves[0]
 	store.mu.Unlock()
-	if first.offsets[o0] != 10 || first.offsets[o1] != 10 {
+	// Cooperative: only the partition that moves is revoked and saved.
+	if len(first.offsets) != 1 || (first.offsets[o0] != 10 && first.offsets[o1] != 10) {
 		t.Fatalf("revoke save %v", first.offsets)
 	}
 	eventually(t, 10*time.Second, "rebalanced", func() bool { return f.Stable("g", 2) })
@@ -275,23 +276,23 @@ func TestConfigValidationAndDefaults(t *testing.T) {
 	if _, err := New(Config{}, h); err == nil {
 		t.Fatal("empty config must fail")
 	}
-	if _, err := New(Config{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}}, nil); err == nil {
+	if _, err := New(Config{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t"}, nil); err == nil {
 		t.Fatal("nil handler must fail")
 	}
 	bad := []Config{
-		{Brokers: []string{"x"}, GroupID: "g", Topics: []string{""}},
-		{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}, HeartbeatInterval: time.Minute, SessionTimeout: time.Second},
-		{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}, MaxWorkers: -1},
-		{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}, FetchMinBytes: 100, FetchMaxBytes: 10},
-		{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}, StartOffset: 7},
-		{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}, CommitInterval: -time.Second},
+		{Brokers: []string{"x:9092"}, GroupID: "g", Topic: ""},
+		{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t", HeartbeatInterval: time.Minute, SessionTimeout: time.Second},
+		{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t", MaxWorkers: -1},
+		{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t", FetchMinBytes: 100, FetchMaxBytes: 10},
+		{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t", StartOffset: 7},
+		{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t", CommitInterval: -time.Second},
 	}
 	for i, cfg := range bad {
 		if _, err := New(cfg, h); err == nil {
 			t.Fatalf("case %d must fail validation", i)
 		}
 	}
-	c, err := New(Config{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}}, h)
+	c, err := New(Config{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t"}, h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +324,7 @@ func TestMiddlewareOrder(t *testing.T) {
 			})
 		}
 	}
-	c, err := New(Config{Brokers: []string{"x"}, GroupID: "g", Topics: []string{"t"}},
+	c, err := New(Config{Brokers: []string{"x:9092"}, GroupID: "g", Topic: "t"},
 		HandlerFunc(func(context.Context, Record) error { order = append(order, "h"); return nil }), mw("outer"), mw("inner"))
 	if err != nil {
 		t.Fatal(err)

@@ -1,8 +1,10 @@
 package kago
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -123,7 +125,7 @@ func TestConsumerReauthenticatesWithoutDisconnects(t *testing.T) {
 
 type identityCodec struct{}
 
-func (identityCodec) Decompress(b []byte) ([]byte, error) { return append([]byte(nil), b...), nil }
+func (identityCodec) NewReader(b []byte) (io.Reader, error) { return bytes.NewReader(b), nil }
 
 func TestCodecsWithoutTheirLibraryStopRun(t *testing.T) {
 	for _, id := range []int8{CodecSnappy, CodecLZ4, CodecZstd} {

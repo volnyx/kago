@@ -21,6 +21,7 @@ const (
 
 type member struct {
 	id               string
+	instance         string // static membership: group_instance_id, "" if dynamic
 	metadata         []byte
 	sessionTimeout   time.Duration
 	rebalanceTimeout time.Duration
@@ -43,13 +44,77 @@ type group struct {
 	delayUntil   time.Time
 	deadline     time.Time
 	offsets      map[kt.TopicPartition]int64
+	epochs       map[kt.TopicPartition]int32 // committed_leader_epoch per offset
+	static       map[string]string           // group_instance_id -> current member ID
+	protocol     string                      // assignor the group agreed on
+	rebalances   int                         // completed rebalances (for tests)
+	violations   []string                    // cooperative protocol violations (for tests)
+}
+
+// checkCooperative models what the cooperative protocol guarantees: a
+// partition a member still claims to own (subscription v1) is never handed to
+// another member in the same generation. A real broker does not check this
+// (the protocol is client-side); the fake records every breach so tests can
+// assert none happened.
+func (g *group) checkCooperative() {
+	claims := map[kt.TopicPartition]string{}
+	for id, m := range g.members {
+		s, err := wire.DecodeSubscription(m.metadata)
+		if err != nil {
+			continue
+		}
+		for t, ps := range s.Owned {
+			for _, p := range ps {
+				claims[kt.TopicPartition{Topic: t, Partition: p}] = id
+			}
+		}
+	}
+	given := map[kt.TopicPartition]string{}
+	for id, raw := range g.assignments {
+		a, err := wire.DecodeAssignment(raw)
+		if err != nil {
+			g.violations = append(g.violations, fmt.Sprintf("gen %d: undecodable assignment for %s", g.generation, id))
+			continue
+		}
+		for t, ps := range a.Topics {
+			for _, p := range ps {
+				tp := kt.TopicPartition{Topic: t, Partition: p}
+				if other, ok := given[tp]; ok {
+					g.violations = append(g.violations, fmt.Sprintf("gen %d: %v assigned to %s and %s", g.generation, tp, other, id))
+				}
+				given[tp] = id
+				if c, ok := claims[tp]; ok && c != id && g.protocol != "range" {
+					g.violations = append(g.violations, fmt.Sprintf("gen %d: %v assigned to %s while %s still owns it", g.generation, tp, id, c))
+				}
+			}
+		}
+	}
+}
+
+// dropMember removes a member and frees its static instance slot.
+func (g *group) dropMember(id string) {
+	if m, ok := g.members[id]; ok && m.instance != "" && g.static[m.instance] == id {
+		delete(g.static, m.instance)
+	}
+	delete(g.members, id)
+}
+
+// staticErr fences a request from an old incarnation of a static member.
+func (g *group) staticErr(inst *string, memberID string) wire.ErrorCode {
+	if inst == nil || *inst == "" {
+		return wire.None
+	}
+	if cur, ok := g.static[*inst]; ok && cur != memberID {
+		return wire.FencedInstanceID
+	}
+	return wire.None
 }
 
 func (c *Cluster) groupLocked(id string) *group {
 	g := c.groups[id]
 	if g == nil {
 		g = &group{id: id, coordinator: c.cfg.CoordinatorID, members: map[string]*member{}, pending: map[string]bool{},
-			offsets: map[kt.TopicPartition]int64{}}
+			offsets: map[kt.TopicPartition]int64{}, epochs: map[kt.TopicPartition]int32{}, static: map[string]string{}}
 		c.groups[id] = g
 	}
 	return g
@@ -98,13 +163,15 @@ func (g *group) allJoined() bool {
 func (g *group) complete(c *Cluster, now time.Time) {
 	for id, m := range g.members {
 		if !m.joining {
-			delete(g.members, id)
+			g.dropMember(id)
 		}
 	}
 	g.generation++
+	g.rebalances++
 	if len(g.members) == 0 {
 		g.state = stateEmpty
 		g.leader = ""
+		g.protocol = ""
 		return
 	}
 	ids := make([]string, 0, len(g.members))
@@ -117,11 +184,15 @@ func (g *group) complete(c *Cluster, now time.Time) {
 	}
 	var all []wire.JoinGroupMember
 	for _, id := range ids {
-		all = append(all, wire.JoinGroupMember{MemberID: id, Metadata: g.members[id].metadata})
+		jm := wire.JoinGroupMember{MemberID: id, Metadata: g.members[id].metadata}
+		if inst := g.members[id].instance; inst != "" {
+			jm.GroupInstanceID = &inst
+		}
+		all = append(all, jm)
 	}
 	for _, id := range ids {
 		m := g.members[id]
-		resp := &wire.JoinGroupResponse{GenerationID: g.generation, ProtocolName: "range", Leader: g.leader, MemberID: id}
+		resp := &wire.JoinGroupResponse{GenerationID: g.generation, ProtocolName: g.protocol, Leader: g.leader, MemberID: id}
 		if id == g.leader {
 			resp.Members = all
 		}
@@ -159,7 +230,7 @@ func (c *Cluster) ticker() {
 			case stateCompleting, stateStable:
 				for id, m := range g.members {
 					if now.Sub(m.lastHB) > m.sessionTimeout {
-						delete(g.members, id)
+						g.dropMember(id)
 						changed = true
 						if len(g.members) == 0 {
 							g.state = stateEmpty
@@ -185,9 +256,53 @@ func (c *Cluster) joinGroup(b *broker, nc net.Conn, r *wire.JoinGroupRequest, cl
 		c.mu.Unlock()
 		return &wire.JoinGroupResponse{ErrorCode: ec, GenerationID: -1}
 	}
-	if r.ProtocolType != "consumer" || !hasProtocol(r.Protocols, "range") {
+	if r.ProtocolType != "consumer" || len(r.Protocols) == 0 || (g.protocol != "" && len(g.members) > 0 && !hasProtocol(r.Protocols, g.protocol)) {
 		c.mu.Unlock()
 		return &wire.JoinGroupResponse{ErrorCode: wire.InconsistentGroupProtocol, GenerationID: -1}
+	}
+	if g.protocol == "" || len(g.members) == 0 {
+		g.protocol = r.Protocols[0].Name
+	}
+	now0 := time.Now()
+	if inst := r.GroupInstanceID; inst != nil && *inst != "" {
+		if ec := g.staticErr(inst, r.MemberID); r.MemberID != "" && ec != wire.None {
+			c.mu.Unlock()
+			return &wire.JoinGroupResponse{ErrorCode: ec, GenerationID: -1}
+		}
+		if r.MemberID == "" { // a static member skips MEMBER_ID_REQUIRED
+			c.memberSeq++
+			id := fmt.Sprintf("%s-%d", client, c.memberSeq)
+			if old, ok := g.members[g.static[*inst]]; ok {
+				// A restarted static member replaces its old incarnation and
+				// keeps its assignment; a stable group does not rebalance.
+				delete(g.members, old.id)
+				if g.assignments != nil {
+					if a, ok := g.assignments[old.id]; ok {
+						g.assignments[id] = a
+						delete(g.assignments, old.id)
+					}
+				}
+				if g.leader == old.id {
+					g.leader = id
+				}
+				old.id = id
+				old.lastHB = now0
+				old.sessionTimeout = time.Duration(r.SessionTimeoutMs) * time.Millisecond
+				old.rebalanceTimeout = time.Duration(r.RebalanceTimeoutMs) * time.Millisecond
+				g.members[id] = old
+				g.static[*inst] = id
+				if g.state == stateStable {
+					resp := &wire.JoinGroupResponse{GenerationID: g.generation, ProtocolName: g.protocol, Leader: g.leader, MemberID: id}
+					c.signalLocked()
+					c.mu.Unlock()
+					return resp
+				}
+			} else {
+				g.pending[id] = true
+				g.static[*inst] = id
+			}
+			r.MemberID = id
+		}
 	}
 	if r.MemberID == "" {
 		c.memberSeq++
@@ -206,8 +321,11 @@ func (c *Cluster) joinGroup(b *broker, nc net.Conn, r *wire.JoinGroupRequest, cl
 		m = &member{id: r.MemberID}
 		g.members[r.MemberID] = m
 	}
+	if r.GroupInstanceID != nil {
+		m.instance = *r.GroupInstanceID
+	}
 	for _, p := range r.Protocols {
-		if p.Name == "range" {
+		if p.Name == g.protocol {
 			m.metadata = p.Metadata
 		}
 	}
@@ -270,6 +388,10 @@ func (c *Cluster) syncGroup(b *broker, nc net.Conn, r *wire.SyncGroupRequest) wi
 		c.mu.Unlock()
 		return &wire.SyncGroupResponse{ErrorCode: ec}
 	}
+	if ec := g.staticErr(r.GroupInstanceID, r.MemberID); ec != wire.None {
+		c.mu.Unlock()
+		return &wire.SyncGroupResponse{ErrorCode: ec}
+	}
 	if ec := c.memberErr(g, r.MemberID, r.GenerationID); ec != wire.None {
 		c.mu.Unlock()
 		return &wire.SyncGroupResponse{ErrorCode: ec}
@@ -290,6 +412,7 @@ func (c *Cluster) syncGroup(b *broker, nc net.Conn, r *wire.SyncGroupRequest) wi
 			g.assignments[a.MemberID] = a.Assignment
 		}
 		g.state = stateStable
+		g.checkCooperative()
 		a := g.assignments[r.MemberID]
 		c.signalLocked()
 		c.mu.Unlock()
@@ -321,6 +444,9 @@ func (c *Cluster) heartbeat(b *broker, r *wire.HeartbeatRequest) wire.Message {
 	if ec := c.coordErr(b, g); ec != wire.None {
 		return &wire.HeartbeatResponse{ErrorCode: ec}
 	}
+	if ec := g.staticErr(r.GroupInstanceID, r.MemberID); ec != wire.None {
+		return &wire.HeartbeatResponse{ErrorCode: ec}
+	}
 	if ec := c.memberErr(g, r.MemberID, r.GenerationID); ec != wire.None {
 		return &wire.HeartbeatResponse{ErrorCode: ec}
 	}
@@ -344,8 +470,10 @@ func (c *Cluster) leaveGroup(b *broker, r *wire.LeaveGroupRequest) wire.Message 
 		out := wire.LeaveGroupMemberResponse{MemberID: lm.MemberID}
 		if _, ok := g.members[lm.MemberID]; !ok {
 			out.ErrorCode = wire.UnknownMemberID
+		} else if ec := g.staticErr(lm.GroupInstanceID, lm.MemberID); ec != wire.None {
+			out.ErrorCode = ec
 		} else {
-			delete(g.members, lm.MemberID)
+			g.dropMember(lm.MemberID)
 			left = true
 		}
 		resp.Members = append(resp.Members, out)
@@ -367,6 +495,9 @@ func (c *Cluster) offsetCommit(b *broker, r *wire.OffsetCommitRequest) wire.Mess
 	defer c.mu.Unlock()
 	g := c.groupLocked(r.GroupID)
 	ec := c.coordErr(b, g)
+	if ec == wire.None {
+		ec = g.staticErr(r.GroupInstanceID, r.MemberID)
+	}
 	if ec == wire.None && !(r.GenerationID == -1 && r.MemberID == "") {
 		ec = c.memberErr(g, r.MemberID, r.GenerationID)
 		if ec == wire.None && g.state == stateCompleting {
@@ -379,6 +510,7 @@ func (c *Cluster) offsetCommit(b *broker, r *wire.OffsetCommitRequest) wire.Mess
 		for _, p := range t.Partitions {
 			if ec == wire.None {
 				g.offsets[kt.TopicPartition{Topic: t.Name, Partition: p.Partition}] = p.Offset
+				g.epochs[kt.TopicPartition{Topic: t.Name, Partition: p.Partition}] = p.LeaderEpoch
 			}
 			rt.Partitions = append(rt.Partitions, wire.OffsetCommitPartitionResponse{Partition: p.Partition, ErrorCode: ec})
 		}
@@ -398,11 +530,15 @@ func (c *Cluster) offsetFetch(b *broker, r *wire.OffsetFetchRequest) wire.Messag
 	for _, t := range r.Topics {
 		rt := wire.OffsetFetchResponseTopic{Name: t.Name}
 		for _, p := range t.Partitions {
-			off, ok := g.offsets[kt.TopicPartition{Topic: t.Name, Partition: p}]
+			tp := kt.TopicPartition{Topic: t.Name, Partition: p}
+			off, ok := g.offsets[tp]
+			epoch := int32(-1)
 			if !ok {
 				off = -1
+			} else if e, ok := g.epochs[tp]; ok {
+				epoch = e
 			}
-			rt.Partitions = append(rt.Partitions, wire.OffsetFetchPartition{Partition: p, Offset: off, LeaderEpoch: -1})
+			rt.Partitions = append(rt.Partitions, wire.OffsetFetchPartition{Partition: p, Offset: off, LeaderEpoch: epoch})
 		}
 		resp.Topics = append(resp.Topics, rt)
 	}
@@ -418,6 +554,18 @@ func (c *Cluster) Committed(groupID, topic string, part int32) int64 {
 	g := c.groupLocked(groupID)
 	if off, ok := g.offsets[kt.TopicPartition{Topic: topic, Partition: part}]; ok {
 		return off
+	}
+	return -1
+}
+
+// CommittedEpoch returns the committed_leader_epoch stored with a group's
+// committed offset (-1 if none).
+func (c *Cluster) CommittedEpoch(groupID, topic string, part int32) int32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.groupLocked(groupID)
+	if e, ok := g.epochs[kt.TopicPartition{Topic: topic, Partition: part}]; ok {
+		return e
 	}
 	return -1
 }
@@ -457,7 +605,31 @@ func (c *Cluster) ExpireMembers(groupID string) {
 	defer c.mu.Unlock()
 	g := c.groupLocked(groupID)
 	g.members = map[string]*member{}
+	g.static = map[string]string{}
 	g.state = stateEmpty
 	g.generation++
 	c.signalLocked()
+}
+
+// Violations returns every cooperative-protocol breach seen in a group: a
+// partition assigned twice in one generation, or to one member while another
+// still claimed it.
+func (c *Cluster) Violations(groupID string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.groupLocked(groupID).violations...)
+}
+
+// Protocol returns the assignor a group agreed on.
+func (c *Cluster) Protocol(groupID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.groupLocked(groupID).protocol
+}
+
+// Rebalances returns how many rebalances a group has completed.
+func (c *Cluster) Rebalances(groupID string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.groupLocked(groupID).rebalances
 }

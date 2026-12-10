@@ -1,5 +1,7 @@
 package wire
 
+import "io"
+
 // lz4Codec decodes LZ4 batches in the LZ4 frame format.
 //
 // The design uses github.com/pierrec/lz4/v4. It cannot be downloaded in the
@@ -8,6 +10,6 @@ package wire
 // this file.
 type lz4Codec struct{}
 
-func (lz4Codec) Decompress([]byte) ([]byte, error) {
+func (lz4Codec) NewReader([]byte) (io.Reader, error) {
 	return nil, missingLibrary("LZ4", "github.com/pierrec/lz4/v4")
 }

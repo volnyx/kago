@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/volnyx/kago/internal/backoff"
@@ -46,6 +47,11 @@ type Options struct {
 	BackoffMin  time.Duration
 	BackoffMax  time.Duration
 	Logger      *slog.Logger
+
+	// OnUnreachable is called once per broker address when bootstrap worked
+	// but dialling a broker's advertised address fails in a way that points
+	// at a misconfigured advertised.listeners (DNS failure, refused, no route).
+	OnUnreachable func(id int32, addr string, err error)
 }
 
 // Cluster is the metadata snapshot plus the broker pool.
@@ -178,7 +184,7 @@ func (c *Cluster) refresher(ctx context.Context) {
 				default:
 				}
 			}
-			c.opts.Logger.Warn("kago: metadata refresh failed", "err", err)
+			c.opts.Logger.Debug("kago: metadata refresh failed, retrying", "err", err)
 			if backoff.Sleep(ctx, bo.Next()) != nil {
 				return
 			}
@@ -343,6 +349,9 @@ type Broker struct {
 	opts   conn.Options
 	dialMu sync.Mutex
 
+	onUnreachable func(id int32, addr string, err error)
+	reportedAddr  string // address already reported unreachable
+
 	mu       sync.Mutex
 	addr     string
 	c        *conn.Conn
@@ -352,7 +361,32 @@ type Broker struct {
 }
 
 func newBroker(id int32, addr string, o Options) *Broker {
-	return &Broker{ID: id, addr: addr, opts: o.Conn, bo: backoff.New(o.BackoffMin, o.BackoffMax)}
+	b := &Broker{ID: id, addr: addr, opts: o.Conn, bo: backoff.New(o.BackoffMin, o.BackoffMax)}
+	if o.OnUnreachable != nil && !isSeed(addr, o.Seeds) {
+		b.onUnreachable = o.OnUnreachable
+	}
+	return b
+}
+
+func isSeed(addr string, seeds []string) bool {
+	for _, s := range seeds {
+		if s == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// advertisedProblem reports dial errors that usually mean the broker
+// advertises an address this client cannot reach: the name does not resolve,
+// nothing listens there, or there is no route. A timeout or reset is more
+// often a real outage, so it is not reported here.
+func advertisedProblem(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH)
 }
 
 // Addr returns the broker's current address.
@@ -422,6 +456,10 @@ func (b *Broker) conn(ctx context.Context, wait bool) (*conn.Conn, error) {
 	if err != nil {
 		if ctx.Err() == nil {
 			b.nextDial = time.Now().Add(b.bo.Next())
+			if b.onUnreachable != nil && b.reportedAddr != addr && advertisedProblem(err) {
+				b.reportedAddr = addr
+				go b.onUnreachable(b.ID, addr, err)
+			}
 		}
 		return nil, err
 	}

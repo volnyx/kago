@@ -2,6 +2,7 @@ package wire
 
 import (
 	"fmt"
+	"io"
 	"sync"
 )
 
@@ -14,17 +15,16 @@ const (
 	CompressionZstd   int8 = 4
 )
 
-// Codec decompresses one RecordBatch records section. Only decompression is
-// needed: kago never produces.
+// Codec decompresses one RecordBatch records section as a stream. kago reads
+// the stream record by record and stops at MaxBatchBytes, so a codec never
+// has to inflate a whole batch (and a decompression bomb costs CPU, not
+// memory). Only decompression is needed: kago never produces.
 type Codec interface {
-	Decompress(src []byte) ([]byte, error)
+	NewReader(src []byte) (io.Reader, error)
 }
 
 // ErrUnsupportedCodec is wrapped when a batch uses a codec kago cannot decode.
 var ErrUnsupportedCodec = fmt.Errorf("wire: unsupported compression codec")
-
-// maxDecompressed bounds a single decompressed records section.
-const maxDecompressed = 256 << 20
 
 // The built-in codecs, one per file (codec_gzip.go, codec_snappy.go,
 // codec_lz4.go, codec_zstd.go). RegisterCodec replaces any of them.

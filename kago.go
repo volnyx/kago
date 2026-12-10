@@ -5,7 +5,7 @@
 //	c, err := kago.New(kago.Config{
 //		Brokers: []string{"kafka:9092"},
 //		GroupID: "billing",
-//		Topics:  []string{"orders"},
+//		Topic:   "orders",
 //	}, kago.Typed(kago.JSON[Order](), func(ctx context.Context, m kago.Message[Order]) error {
 //		return bill(ctx, m.Value)
 //	}))
@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"sync/atomic"
@@ -34,6 +33,7 @@ import (
 	"github.com/volnyx/kago/internal/fetch"
 	"github.com/volnyx/kago/internal/group"
 	"github.com/volnyx/kago/internal/kt"
+	"github.com/volnyx/kago/internal/obs"
 	"github.com/volnyx/kago/internal/sasl"
 	"github.com/volnyx/kago/internal/status"
 	"github.com/volnyx/kago/internal/wire"
@@ -59,14 +59,23 @@ type Middleware func(Handler) Handler
 // stay valid as long as you hold them, and holding one keeps its whole fetch
 // response alive.
 type Record struct {
-	Topic     string
-	Partition int32
-	Offset    int64
-	Key       []byte // aliases the fetch buffer
-	Value     []byte
-	Headers   []Header
-	Timestamp time.Time
+	Topic         string
+	Partition     int32
+	Offset        int64
+	Key           []byte // aliases the fetch buffer
+	Value         []byte
+	Headers       []Header
+	Timestamp     time.Time     // zero when the producer set none
+	TimestampType TimestampType // CreateTime | LogAppendTime
 }
+
+// TimestampType says who set a record's Timestamp.
+type TimestampType = kt.TimestampType
+
+const (
+	CreateTime    = kt.CreateTime    // set by the producer
+	LogAppendTime = kt.LogAppendTime // set by the broker when it appended the batch
+)
 
 // Header is one record header.
 type Header = kt.Header
@@ -88,13 +97,14 @@ func (f DecodeFunc[T]) Decode(b []byte) (T, error) { return f(b) }
 
 // Message is a record with a decoded value.
 type Message[T any] struct {
-	Topic     string
-	Partition int32
-	Offset    int64
-	Key       []byte
-	Value     T
-	Headers   []Header
-	Timestamp time.Time
+	Topic         string
+	Partition     int32
+	Offset        int64
+	Key           []byte
+	Value         T
+	Headers       []Header
+	Timestamp     time.Time
+	TimestampType TimestampType
 }
 
 // DecodeError reports a value the Decoder rejected.
@@ -118,7 +128,7 @@ func Typed[T any](d Decoder[T], fn func(context.Context, Message[T]) error) Hand
 		if err != nil {
 			return &DecodeError{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Err: err}
 		}
-		return fn(ctx, Message[T]{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Key: r.Key, Value: v, Headers: r.Headers, Timestamp: r.Timestamp})
+		return fn(ctx, Message[T]{Topic: r.Topic, Partition: r.Partition, Offset: r.Offset, Key: r.Key, Value: v, Headers: r.Headers, Timestamp: r.Timestamp, TimestampType: r.TimestampType})
 	})
 }
 
@@ -209,7 +219,12 @@ const (
 	Rebalanced       = kt.Rebalanced
 	OffsetReset      = kt.OffsetReset
 	HandlerTimeout   = kt.HandlerTimeout
-	EventsDropped    = kt.EventsDropped
+	MembershipLost   = kt.MembershipLost
+	TopicMissing     = kt.TopicMissing
+	// AdvertisedUnreachable: bootstrap worked but a broker's advertised
+	// address cannot be dialled; check the broker's advertised.listeners.
+	AdvertisedUnreachable = kt.AdvertisedUnreachable
+	EventsDropped         = kt.EventsDropped
 )
 
 // Error is a fatal Kafka error, carrying the Kafka error code. Use errors.Is
@@ -229,6 +244,7 @@ var (
 	ErrCorruptMessage     = &Error{Code: int16(wire.CorruptMessage), Name: wire.CorruptMessage.String()}
 	ErrSASLAuthentication = &Error{Code: int16(wire.SaslAuthenticationFailed), Name: wire.SaslAuthenticationFailed.String()}
 	ErrSASLMechanism      = &Error{Code: int16(wire.UnsupportedSaslMechanism), Name: wire.UnsupportedSaslMechanism.String()}
+	ErrFencedInstanceID   = &Error{Code: int16(wire.FencedInstanceID), Name: wire.FencedInstanceID.String()}
 )
 
 // ErrUnsupportedCodec is wrapped by Run's error when a batch uses a
@@ -238,8 +254,10 @@ var ErrUnsupportedCodec = wire.ErrUnsupportedCodec
 // ErrUnavailable is returned by Run once nothing could be fetched for MaxUnavailable.
 var ErrUnavailable = kt.ErrUnavailable
 
-// Codec decompresses one RecordBatch records section. gzip, Snappy, LZ4 and
-// Zstd are built in; RegisterCodec replaces any of them.
+// Codec decompresses one RecordBatch records section as a stream: kago reads
+// it record by record and never inflates a whole batch. gzip is built in;
+// Snappy, LZ4 and Zstd have their slots ready but need their libraries (see
+// DEVIATIONS.md); RegisterCodec replaces any of them.
 type Codec = wire.Codec
 
 // Kafka compression codec IDs, for RegisterCodec.
@@ -253,46 +271,211 @@ const (
 // RegisterCodec replaces the decompressor for a Kafka compression codec ID.
 func RegisterCodec(id int8, c Codec) { wire.RegisterCodec(id, c) }
 
-// Config configures a Consumer. Only Brokers, GroupID and Topics are
+// Delivery says when a record's offset may be saved.
+type Delivery int
+
+const (
+	// AtLeastOnce (default): an offset becomes saveable when its Handle
+	// returns nil. A crash redelivers what was not saved yet.
+	AtLeastOnce Delivery = iota
+	// AtMostOnce (soft): an offset becomes saveable when its record is
+	// handed out, before Handle runs, and failed records are not retried.
+	AtMostOnce
+)
+
+func (d Delivery) String() string {
+	switch d {
+	case AtLeastOnce:
+		return "AtLeastOnce"
+	case AtMostOnce:
+		return "AtMostOnce"
+	}
+	return fmt.Sprintf("Delivery(%d)", int(d))
+}
+
+// CommitMode says when saveable offsets are saved.
+type CommitMode int
+
+const (
+	// Periodic (default): every CommitInterval, and on revoke and shutdown.
+	Periodic CommitMode = iota
+	// Instant: per partition, after each batch's handlers finish
+	// (at-least-once) or before a batch is handed out (at-most-once). It
+	// costs one commit round trip per batch and blocks only that
+	// partition's worker.
+	Instant
+)
+
+func (m CommitMode) String() string {
+	switch m {
+	case Periodic:
+		return "Periodic"
+	case Instant:
+		return "Instant"
+	}
+	return fmt.Sprintf("CommitMode(%d)", int(m))
+}
+
+// Metrics creates kago's instruments; nil Config.Metrics means a no-op that
+// costs one interface call and no allocation. Names follow OpenTelemetry's
+// messaging conventions (messaging.client.consumed.messages,
+// messaging.process.duration, messaging.client.operation.duration) with
+// kago.* internals (kago.consumer.lag, kago.buffer.bytes, kago.rebalances,
+// kago.broker.connected, kago.commit.duration, kago.record.age).
+type Metrics = obs.Metrics
+
+// Counter adds to a monotonic sum.
+type Counter = obs.Counter
+
+// Gauge records a current value.
+type Gauge = obs.Gauge
+
+// Histogram records a distribution.
+type Histogram = obs.Histogram
+
+// Attrs is an attribute set, built once per partition or broker and reused.
+type Attrs = obs.Attrs
+
+// Attr is one attribute.
+type Attr = obs.Attr
+
+// WithPartitionAttr returns m with the partition attribute
+// (messaging.destination.partition.id) turned on for per-partition
+// instruments. It is off by default to bound cardinality.
+func WithPartitionAttr(m Metrics) Metrics { return partitionMetrics{m} }
+
+type partitionMetrics struct{ Metrics }
+
+func (partitionMetrics) PartitionAttr() bool { return true }
+
+// Config configures a Consumer. Only Brokers, GroupID and Topic are
 // required; zero values mean the defaults shown. Every boolean is phrased so
 // that false is the safe choice.
 type Config struct {
 	// Required.
 	Brokers []string // bootstrap "host:port"; prefer a stable DNS name
 	GroupID string
-	Topics  []string
+	Topic   string // exactly one topic
 
 	// Optional: zero values mean the defaults shown.
-	ClientID         string        // "kago"
-	TLS              *tls.Config   // nil = plaintext
-	SASL             SASL          // nil = no authentication
-	MaxWorkers       int           // 0 = one per assigned partition
-	StartOffset      StartOffset   // Earliest (default) | Latest
-	CommitInterval   time.Duration // 5s
+	ClientID    string      // "kago"
+	TLS         *tls.Config // nil = plaintext
+	SASL        SASL        // nil = no authentication
+	InstanceID  string      // "" = dynamic member; set for static membership (KIP-345), e.g. the pod name
+	Assignor    Assignor    // nil = cooperative-sticky; kago.Range() for eager; every member of a group must use the same one
+	MaxWorkers  int         // 0 = one per assigned partition
+	StartOffset StartOffset // Earliest (default) | Latest
+
+	Delivery         Delivery      // AtLeastOnce (default) | AtMostOnce (soft)
+	CommitMode       CommitMode    // Periodic (default) | Instant
+	CommitInterval   time.Duration // 5s, for Periodic
 	SkipRevokeCommit bool          // false = save offsets on revoke and shutdown
 	Offsets          OffsetStore   // nil = broker store
-	MaxUnavailable   time.Duration // 2m; then Run returns ErrUnavailable
 
-	RetryAttempts  int                                                  // retries after a failed Handle; values below 1 mean 1
+	RetryAttempts  int                                                  // retries after a failed Handle; values below 1 mean 1 (none in AtMostOnce)
 	Backoff        func(retry int) time.Duration                        // wait before retry n (from 1); nil = retry immediately
 	OnHandlerError func(ctx context.Context, r Record, err error) error // after the last retry; nil = stop Run; return nil to drop
 
-	SessionTimeout    time.Duration // 45s
+	SessionTimeout    time.Duration // 45s; longer for static members
 	HeartbeatInterval time.Duration // 3s
 	RebalanceTimeout  time.Duration // 5m; also the max duration of one Handle call
+	ShutdownTimeout   time.Duration // 20s; Run returns within it after ctx is cancelled (keep it under the pod's grace period)
+	MaxUnavailable    time.Duration // 2m; then Run returns ErrUnavailable
 
 	FetchMinBytes           int32         // 1
 	FetchMaxWait            time.Duration // 500ms
 	FetchMaxBytes           int32         // 50 MiB
 	PartitionMaxBytes       int32         // 1 MiB
+	MaxBatchBytes           int64         // 32 MiB of records from one batch at a time; past it, refetch from the next offset
 	MaxBufferedBytes        int64         // 64 MiB for the whole consumer
 	MaxBufferedPerPartition int64         // 4 MiB
 
-	Dial   func(ctx context.Context, network, addr string) (net.Conn, error) // tests, custom networking
-	Logger *slog.Logger
+	Metrics Metrics                                                           // nil = no-op
+	Logger  *slog.Logger                                                      // nil = slog.Default(); every record carries component=kago
+	Dial    func(ctx context.Context, network, addr string) (net.Conn, error) // tests, custom networking
 
 	OnAssigned func(ctx context.Context, tps []TopicPartition)
 	OnRevoked  func(ctx context.Context, tps []TopicPartition)
+}
+
+func assignor(a Assignor) group.Assignor {
+	switch a.(type) {
+	case nil:
+		return group.CooperativeSticky{}
+	case rangeAssignor:
+		return group.Range{}
+	}
+	return assignorAdapter{a}
+}
+
+// shutdownTimeout picks Config.ShutdownTimeout, then a test override, then 20 s.
+func shutdownTimeout(cfg Config, t tuning) time.Duration {
+	switch {
+	case cfg.ShutdownTimeout > 0:
+		return cfg.ShutdownTimeout
+	case t.shutdownTimeout > 0:
+		return t.shutdownTimeout
+	}
+	return 20 * time.Second
+}
+
+// GroupMember is one member's subscription, as the group leader sees it.
+type GroupMember struct {
+	ID         string
+	InstanceID string // static membership, "" if dynamic
+	Topics     []string
+	Owned      []TopicPartition // what the member owns as it joins, for sticky and cooperative assignors
+}
+
+// Assignor plans which member gets which partitions; the group leader runs
+// it at every rebalance. Name is the protocol name sent to the broker, so
+// every member of a group must use an assignor with the same name. Assign
+// receives each subscribed topic's partition count and returns each member's
+// partitions. A plan that assigns a partition twice, to an unsubscribed
+// member, or that does not exist is rejected and the built-in
+// cooperative-sticky plan is used for that generation.
+//
+// Every assignor except Range runs under the cooperative protocol: a
+// partition the plan moves away from its current owner is withheld until
+// that owner has revoked it, then handed over in a second short round. So a
+// custom assignor never causes double processing, whatever it returns.
+type Assignor interface {
+	Name() string
+	Assign(members []GroupMember, partitions map[string]int32) map[string][]TopicPartition
+}
+
+// Range returns Kafka's eager range assignor: every member gives up all its
+// partitions on each rebalance. Use it for groups that cannot rebalance
+// cooperatively, for example while migrating from eager Java consumers.
+func Range() Assignor { return rangeAssignor{} }
+
+type rangeAssignor struct{}
+
+func (rangeAssignor) Name() string { return group.Range{}.Name() }
+
+func (rangeAssignor) Assign(members []GroupMember, partitions map[string]int32) map[string][]TopicPartition {
+	return group.Range{}.Assign(toMembers(members), partitions)
+}
+
+func toMembers(ms []GroupMember) []group.Member {
+	out := make([]group.Member, len(ms))
+	for i, m := range ms {
+		out[i] = group.Member{ID: m.ID, InstanceID: m.InstanceID, Topics: m.Topics, Owned: m.Owned}
+	}
+	return out
+}
+
+// assignorAdapter runs a public Assignor behind the internal interface.
+type assignorAdapter struct{ a Assignor }
+
+func (x assignorAdapter) Name() string { return x.a.Name() }
+
+func (x assignorAdapter) Assign(members []group.Member, partitions map[string]int32) map[string][]kt.TopicPartition {
+	ms := make([]GroupMember, len(members))
+	for i, m := range members {
+		ms[i] = GroupMember{ID: m.ID, InstanceID: m.InstanceID, Topics: m.Topics, Owned: m.Owned}
+	}
+	return x.a.Assign(ms, partitions)
 }
 
 // tuning holds internal knobs that tests shorten. Zero values mean defaults.
@@ -313,6 +496,16 @@ type Consumer struct {
 	tracker *status.Tracker
 	started atomic.Bool
 	tune    tuning
+	metrics *obs.Instruments // created once in New
+	budget  atomic.Pointer[fetch.Budget]
+}
+
+// buffered returns the bytes the consumer holds right now (tests).
+func (c *Consumer) buffered() int64 {
+	if b := c.budget.Load(); b != nil {
+		return b.Used()
+	}
+	return 0
 }
 
 func (c *Config) defaults() {
@@ -343,11 +536,27 @@ func (c *Config) defaults() {
 		c.MaxBufferedBytes = 64 << 20
 	}
 	if c.MaxBufferedPerPartition == 0 {
-		c.MaxBufferedPerPartition = 4 << 20
+		c.MaxBufferedPerPartition = min(4<<20, c.MaxBufferedBytes)
+	}
+	if c.MaxBatchBytes == 0 {
+		c.MaxBatchBytes = min(32<<20, c.MaxBufferedBytes)
 	}
 	if c.Logger == nil {
-		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+		c.Logger = slog.Default()
 	}
+	c.Logger = c.Logger.With("component", "kago")
+}
+
+// warnings returns settings that are legal but likely not what was meant.
+func (c *Config) warnings() []string {
+	var out []string
+	if c.SessionTimeout < 6*time.Second || c.SessionTimeout > 30*time.Minute {
+		out = append(out, fmt.Sprintf("SessionTimeout %v is outside Kafka's default broker bounds (6s to 30m); the broker may reject it with INVALID_SESSION_TIMEOUT", c.SessionTimeout))
+	}
+	if c.InstanceID != "" && c.SessionTimeout < 30*time.Second {
+		out = append(out, fmt.Sprintf("InstanceID is set but SessionTimeout is %v; a static member keeps its partitions only if it restarts within SessionTimeout, so a few minutes is typical", c.SessionTimeout))
+	}
+	return out
 }
 
 func (c *Config) validate() error {
@@ -356,25 +565,43 @@ func (c *Config) validate() error {
 	if len(c.Brokers) == 0 {
 		bad("Brokers is required")
 	}
+	for _, b := range c.Brokers {
+		if _, port, err := net.SplitHostPort(b); err != nil || port == "" {
+			bad("broker %q is not host:port", b)
+		}
+	}
 	if c.GroupID == "" {
 		bad("GroupID is required")
 	}
-	if len(c.Topics) == 0 {
-		bad("Topics is required")
-	}
-	for _, t := range c.Topics {
-		if t == "" {
-			bad("empty topic name")
-		}
+	if c.Topic == "" {
+		bad("Topic is required (exactly one topic; two topics means two consumers, which may share a GroupID)")
 	}
 	for name, d := range map[string]time.Duration{"CommitInterval": c.CommitInterval, "MaxUnavailable": c.MaxUnavailable,
-		"SessionTimeout": c.SessionTimeout, "HeartbeatInterval": c.HeartbeatInterval, "RebalanceTimeout": c.RebalanceTimeout, "FetchMaxWait": c.FetchMaxWait} {
+		"SessionTimeout": c.SessionTimeout, "HeartbeatInterval": c.HeartbeatInterval, "RebalanceTimeout": c.RebalanceTimeout, "FetchMaxWait": c.FetchMaxWait, "ShutdownTimeout": c.ShutdownTimeout} {
 		if d < 0 {
 			bad("%s must not be negative", name)
 		}
 	}
+	if c.RebalanceTimeout < c.SessionTimeout {
+		bad("RebalanceTimeout (%v) must be at least SessionTimeout (%v)", c.RebalanceTimeout, c.SessionTimeout)
+	}
 	if c.HeartbeatInterval >= c.SessionTimeout {
-		bad("HeartbeatInterval (%v) must be below SessionTimeout (%v)", c.HeartbeatInterval, c.SessionTimeout)
+		bad("HeartbeatInterval (%v) must be below SessionTimeout (%v); a third of it or less is typical", c.HeartbeatInterval, c.SessionTimeout)
+	}
+	if c.MaxBatchBytes > c.MaxBufferedBytes {
+		bad("MaxBatchBytes (%d) exceeds MaxBufferedBytes (%d)", c.MaxBatchBytes, c.MaxBufferedBytes)
+	}
+	if c.Delivery != AtLeastOnce && c.Delivery != AtMostOnce {
+		bad("unknown Delivery %d", c.Delivery)
+	}
+	if c.CommitMode != Periodic && c.CommitMode != Instant {
+		bad("unknown CommitMode %d", c.CommitMode)
+	}
+	if c.MaxBufferedPerPartition > c.MaxBufferedBytes {
+		bad("MaxBufferedPerPartition (%d) exceeds MaxBufferedBytes (%d)", c.MaxBufferedPerPartition, c.MaxBufferedBytes)
+	}
+	if c.RetryAttempts < 0 {
+		bad("RetryAttempts must not be negative (values below 1 already mean 1)")
 	}
 	if c.MaxWorkers < 0 {
 		bad("MaxWorkers must not be negative")
@@ -382,7 +609,7 @@ func (c *Config) validate() error {
 	if c.StartOffset != Earliest && c.StartOffset != Latest {
 		bad("unknown StartOffset %d", c.StartOffset)
 	}
-	if c.FetchMinBytes < 0 || c.FetchMaxBytes < 0 || c.PartitionMaxBytes < 0 || c.MaxBufferedBytes < 0 || c.MaxBufferedPerPartition < 0 {
+	if c.FetchMinBytes < 0 || c.FetchMaxBytes < 0 || c.PartitionMaxBytes < 0 || c.MaxBufferedBytes < 0 || c.MaxBufferedPerPartition < 0 || c.MaxBatchBytes < 0 {
 		bad("byte limits must not be negative")
 	}
 	if c.FetchMinBytes > c.FetchMaxBytes {
@@ -397,7 +624,6 @@ func New(cfg Config, h Handler, mw ...Middleware) (*Consumer, error) {
 	if h == nil {
 		return nil, errors.New("kago: nil Handler")
 	}
-	cfg.Topics = append([]string(nil), cfg.Topics...)
 	cfg.Brokers = append([]string(nil), cfg.Brokers...)
 	cfg.defaults()
 	if err := cfg.validate(); err != nil {
@@ -406,7 +632,8 @@ func New(cfg Config, h Handler, mw ...Middleware) (*Consumer, error) {
 	for i := len(mw) - 1; i >= 0; i-- {
 		h = mw[i](h)
 	}
-	return &Consumer{cfg: cfg, handler: h, tracker: status.New(status.DefaultBuffer, nil)}, nil
+	return &Consumer{cfg: cfg, handler: h, tracker: status.New(status.DefaultBuffer, nil),
+		metrics: obs.New(cfg.Metrics, cfg.Topic, cfg.GroupID)}, nil
 }
 
 // Health returns a snapshot for readiness probes and metrics.
@@ -442,25 +669,38 @@ func (c *Consumer) Run(ctx context.Context) error {
 			return hook(context.WithValue(ctx, loggerKey{}, logger), Record(r), err)
 		}
 	}
+	c.tracker.SetLogger(cfg.Logger)
+	for _, w := range cfg.warnings() {
+		cfg.Logger.Warn("kago: config: " + w)
+	}
 	cl := cluster.New(cluster.Options{
-		Seeds: cfg.Brokers, Topics: cfg.Topics, Conn: copts, MaxAge: c.tune.metadataMaxAge,
+		Seeds: cfg.Brokers, Topics: []string{cfg.Topic}, Conn: copts, MaxAge: c.tune.metadataMaxAge,
 		BackoffMin: c.tune.backoffMin, BackoffMax: c.tune.backoffMax, Logger: cfg.Logger,
+		OnUnreachable: func(id int32, addr string, err error) {
+			e := fmt.Errorf("kago: bootstrap worked, but broker %d advertises %s, which this client cannot reach (%v); check the broker's advertised.listeners", id, addr, err)
+			cfg.Logger.Error(e.Error(), "broker", id, "advertised", addr)
+			c.tracker.Emit(kt.AdvertisedUnreachable, nil, e)
+		},
 	})
 	h := c.handler
+	budget := fetch.NewBudget(cfg.MaxBufferedBytes)
+	c.budget.Store(budget)
 	m := group.New(cl, c.tracker, func(ctx context.Context, r kt.Record) error { return h.Handle(ctx, Record(r)) }, group.Options{
-		GroupID: cfg.GroupID, Topics: cfg.Topics,
+		GroupID: cfg.GroupID, Topics: []string{cfg.Topic}, InstanceID: cfg.InstanceID, Assignor: assignor(cfg.Assignor),
 		SessionTimeout: cfg.SessionTimeout, RebalanceTimeout: cfg.RebalanceTimeout, HeartbeatInterval: cfg.HeartbeatInterval,
 		CommitInterval: cfg.CommitInterval, MaxUnavailable: cfg.MaxUnavailable, ResetTimestamp: reset, SkipRevokeCommit: cfg.SkipRevokeCommit,
 		Store: cfg.Offsets, OnAssigned: cfg.OnAssigned, OnRevoked: cfg.OnRevoked,
 		Conn: copts,
 		Fetch: fetch.Options{
 			MaxWait: cfg.FetchMaxWait, MinBytes: cfg.FetchMinBytes, MaxBytes: cfg.FetchMaxBytes, PartitionMaxBytes: cfg.PartitionMaxBytes,
-			PerPartitionCap: cfg.MaxBufferedPerPartition, ResetTimestamp: reset, Budget: fetch.NewBudget(cfg.MaxBufferedBytes), Logger: cfg.Logger,
+			PerPartitionCap: cfg.MaxBufferedPerPartition, MaxBatchBytes: cfg.MaxBatchBytes, ResetTimestamp: reset, Budget: budget, Logger: cfg.Logger,
 		},
 		Work: work.Options{MaxWorkers: cfg.MaxWorkers, Quantum: c.tune.quantum, QuantumTime: c.tune.quantumTime,
-			RetryAttempts: cfg.RetryAttempts, Backoff: cfg.Backoff, OnHandlerError: onErr, Logger: cfg.Logger},
+			RetryAttempts: cfg.RetryAttempts, Backoff: cfg.Backoff, OnHandlerError: onErr, Logger: cfg.Logger,
+			AtMostOnce: cfg.Delivery == AtMostOnce},
+		Instant: cfg.CommitMode == Instant, Metrics: c.metrics,
 		BackoffMin: c.tune.backoffMin, BackoffMax: c.tune.backoffMax,
-		LivenessCheck: c.tune.livenessCheck, ShutdownTimeout: c.tune.shutdownTimeout, Logger: cfg.Logger,
+		LivenessCheck: c.tune.livenessCheck, ShutdownTimeout: shutdownTimeout(cfg, c.tune), Logger: cfg.Logger,
 	})
 	return m.Run(ctx)
 }

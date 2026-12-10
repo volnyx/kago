@@ -1,13 +1,15 @@
 package wire
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"slices"
+	"io"
+	"math"
 	"sort"
 	"time"
 
@@ -34,16 +36,141 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // DecodeResult is the outcome of decoding one partition's record set.
 type DecodeResult struct {
 	Records  []kt.Record
-	Next     int64 // next fetch position
-	Retained int64 // bytes the records keep alive (for the memory budget)
+	Epochs   []int32 // partition leader epoch of each record's batch, aligned with Records
+	Next     int64   // next fetch position
+	Retained int64   // bytes the records keep alive (for the memory budget)
+	// Truncated reports that decoding stopped at a record boundary because
+	// MaxBatchBytes of records were held; Next is the first record not
+	// delivered, so the next Fetch continues inside the same batch.
+	Truncated bool
 }
 
-// DecodeRecordSet decodes a Fetch record set for one partition. It returns
-// records at or after fetchOffset, the next fetch position, and stops quietly
-// at a partial trailing batch. CRC or framing failures return a *kt.Error with
-// CORRUPT_MESSAGE; an unregistered codec wraps ErrUnsupportedCodec.
+// ErrRecordTooLarge is wrapped when one record is larger than the per-record
+// limit (MaxBufferedBytes): it cannot be delivered within the memory ceiling.
+var ErrRecordTooLarge = errors.New("wire: record larger than the memory limit")
+
+// DefaultMaxBatchBytes is MaxBatchBytes when none is given.
+const DefaultMaxBatchBytes = 32 << 20
+
+// Limits bound what one decode call holds in memory.
+type Limits struct {
+	// MaxBatchBytes stops decoding at a record boundary once this many record
+	// bytes are held (at least one record is always delivered). 0 = 32 MiB.
+	MaxBatchBytes int64
+	// MaxRecordBytes fails a single record larger than this with
+	// ErrRecordTooLarge. 0 = no limit beyond the wire format's.
+	MaxRecordBytes int64
+}
+
+// arenaChunk is the allocation unit for records decoded from a compressed
+// stream: keys and values of many small records share one chunk.
+const arenaChunk = 64 << 10
+
+// DecodeRecordSet decodes a Fetch record set for one partition with the
+// default limits.
 func DecodeRecordSet(set []byte, topic string, partition int32, fetchOffset int64) (DecodeResult, error) {
+	return DecodeRecords(set, topic, partition, fetchOffset, Limits{})
+}
+
+// recordSource yields the records section of one batch: the batch bytes
+// themselves, or a decompression stream.
+type recordSource interface {
+	length() (int64, error)
+	peek(n int) ([]byte, error)
+	skip(n int64) error
+	body(n int64) ([]byte, error)
+}
+
+type sliceSource struct{ b []byte }
+
+func (s *sliceSource) length() (int64, error) {
+	v, n := binary.Varint(s.b)
+	if n <= 0 {
+		return 0, errors.New("record length")
+	}
+	s.b = s.b[n:]
+	return v, nil
+}
+
+func (s *sliceSource) peek(n int) ([]byte, error) {
+	if n > len(s.b) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return s.b[:n], nil
+}
+
+func (s *sliceSource) skip(n int64) error {
+	if n > int64(len(s.b)) {
+		return io.ErrUnexpectedEOF
+	}
+	s.b = s.b[n:]
+	return nil
+}
+
+func (s *sliceSource) body(n int64) ([]byte, error) {
+	if n > int64(len(s.b)) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	out := s.b[:n:n]
+	s.b = s.b[n:]
+	return out, nil
+}
+
+// streamSource reads records from a decompression stream. Bodies are copied
+// into shared arena chunks; skipped records are read and discarded, never kept.
+type streamSource struct {
+	r        *bufio.Reader
+	arena    []byte
+	retained int64 // arena bytes allocated
+}
+
+func (s *streamSource) length() (int64, error) { return binary.ReadVarint(s.r) }
+func (s *streamSource) peek(n int) ([]byte, error) {
+	return s.r.Peek(n)
+}
+func (s *streamSource) skip(n int64) error {
+	_, err := io.CopyN(io.Discard, s.r, n)
+	return err
+}
+
+func (s *streamSource) body(n int64) ([]byte, error) {
+	if int64(cap(s.arena)-len(s.arena)) < n {
+		s.arena = make([]byte, 0, max(n, arenaChunk))
+		s.retained += int64(cap(s.arena))
+	}
+	l := len(s.arena)
+	s.arena = s.arena[:l+int(n)]
+	out := s.arena[l : l+int(n) : l+int(n)]
+	if _, err := io.ReadFull(s.r, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// recordPrefix is the most a record's attributes, timestampDelta and
+// offsetDelta can take: one byte and two 10-byte varints.
+const recordPrefix = 21
+
+// DecodeRecords decodes a Fetch record set for one partition. It returns the
+// records at or after fetchOffset and the next fetch position, and stops
+// quietly at a partial trailing batch. Compressed batches are decompressed as
+// a stream, record by record: decoding stops at a record boundary once
+// lim.MaxBatchBytes of records are held (Truncated, Next = the first record
+// not delivered), and records below fetchOffset are read and discarded. CRC or
+// framing failures return a *kt.Error with CORRUPT_MESSAGE; an unregistered
+// codec wraps ErrUnsupportedCodec; one record over lim.MaxRecordBytes wraps
+// ErrRecordTooLarge.
+func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64, lim Limits) (DecodeResult, error) {
+	maxBatch := lim.MaxBatchBytes
+	if maxBatch <= 0 {
+		maxBatch = DefaultMaxBatchBytes
+	}
+	maxRecord := lim.MaxRecordBytes
+	if maxRecord <= 0 {
+		maxRecord = math.MaxInt32
+	}
 	res := DecodeResult{Next: fetchOffset}
+	var held int64 // record bytes delivered by this call
 	for len(set) >= 12 {
 		base := int64(binary.BigEndian.Uint64(set[0:8]))
 		blen := int32(binary.BigEndian.Uint32(set[batchLenOffset:12]))
@@ -64,6 +191,7 @@ func DecodeRecordSet(set []byte, topic string, partition int32, fetchOffset int6
 		if want, got := binary.BigEndian.Uint32(batch[crcOffset:attrOffset]), crc32.Checksum(batch[attrOffset:], castagnoli); want != got {
 			return res, ErrCorrupt(fmt.Sprintf("crc mismatch at offset %d", base))
 		}
+		epoch := int32(binary.BigEndian.Uint32(batch[12:16]))
 		attrs := int16(binary.BigEndian.Uint16(batch[21:23]))
 		lastDelta := int32(binary.BigEndian.Uint32(batch[23:27]))
 		baseTs := int64(binary.BigEndian.Uint64(batch[27:35]))
@@ -80,39 +208,79 @@ func DecodeRecordSet(set []byte, topic string, partition int32, fetchOffset int6
 			}
 			continue
 		}
+		// Offsets in a batch are distinct and within [base, base+lastDelta].
+		if count < 0 || int64(count) > int64(lastDelta)+1 {
+			return res, ErrCorrupt(fmt.Sprintf("record count %d", count))
+		}
+		tsType := kt.CreateTime
+		if attrs&attrLogAppendTime != 0 {
+			tsType = kt.LogAppendTime
+		}
+		var src recordSource
+		var stream *streamSource
 		if c := int8(attrs & attrCompressionMask); c != CompressionNone {
 			codec, ok := lookupCodec(c)
 			if !ok {
 				return res, fmt.Errorf("%w %d", ErrUnsupportedCodec, c)
 			}
-			out, err := codec.Decompress(data)
+			r, err := codec.NewReader(data)
 			if errors.Is(err, ErrUnsupportedCodec) {
 				return res, err
 			}
 			if err != nil {
 				return res, ErrCorrupt(fmt.Sprintf("decompress codec %d: %v", c, err))
 			}
-			data = out
-			res.Retained += int64(len(out))
+			stream = &streamSource{r: bufio.NewReaderSize(r, 32<<10)}
+			src = stream
 		} else {
-			res.Retained += int64(len(batch))
+			if int64(count) > int64(len(data))/minRecordLength+1 {
+				return res, ErrCorrupt(fmt.Sprintf("record count %d", count))
+			}
+			src = &sliceSource{b: data}
 		}
-		if count < 0 || int64(count) > int64(len(data))/minRecordLength+1 {
-			return res, ErrCorrupt(fmt.Sprintf("record count %d", count))
-		}
-		res.Records = slices.Grow(res.Records, int(count))
-		var arena []kt.Header // one header allocation per batch, not per record
-		d := NewDecoder(data)
+		kept := 0
+		var arena []kt.Header // one header allocation per run of records, not per record
+		stopped := false
 		for i := int32(0); i < count; i++ {
-			l := d.Varint()
-			if d.Err() != nil || l < 0 || l > int64(d.Remaining()) {
+			l, err := src.length()
+			if err != nil || l < 3 || l > math.MaxInt32 {
 				return res, ErrCorrupt("record length")
 			}
-			rd := NewDecoder(d.b[d.off : d.off+int(l)])
-			d.Skip(int(l))
+			pre, err := src.peek(int(min(l, recordPrefix)))
+			if err != nil {
+				return res, ErrCorrupt("record body")
+			}
+			pd := NewDecoder(pre)
+			pd.Int8()
+			pd.Varint()
+			offDelta := pd.Varint()
+			if pd.Err() != nil {
+				return res, ErrCorrupt("record body")
+			}
+			off := base + offDelta
+			if off < fetchOffset {
+				if err := src.skip(l); err != nil {
+					return res, ErrCorrupt("record body")
+				}
+				continue
+			}
+			if held > 0 && held+l > maxBatch {
+				res.Next = max(res.Next, off)
+				res.Truncated = true
+				stopped = true
+				break
+			}
+			if l > maxRecord {
+				return res, fmt.Errorf("%w: %s-%d offset %d is %d bytes, limit %d", ErrRecordTooLarge, topic, partition, off, l, maxRecord)
+			}
+			body, err := src.body(l)
+			if err != nil {
+				return res, ErrCorrupt("record body")
+			}
+			rd := NewDecoder(body)
 			rd.Int8() // record attributes (unused)
 			tsDelta := rd.Varint()
-			offDelta := rd.Varint()
+			rd.Varint() // offsetDelta, read above
 			key := rd.VarBytes()
 			val := rd.VarBytes()
 			nh := rd.Varint()
@@ -122,7 +290,7 @@ func DecodeRecordSet(set []byte, topic string, partition int32, fetchOffset int6
 			var hs []kt.Header
 			if nh > 0 {
 				if cap(arena)-len(arena) < int(nh) {
-					arena = make([]kt.Header, 0, max(int(nh)*int(count-i), 16))
+					arena = make([]kt.Header, 0, max(int(nh)*4, 16))
 				}
 				hs = arena[len(arena) : len(arena)+int(nh) : len(arena)+int(nh)]
 				arena = arena[:len(arena)+int(nh)]
@@ -134,18 +302,29 @@ func DecodeRecordSet(set []byte, topic string, partition int32, fetchOffset int6
 			if rd.Err() != nil {
 				return res, ErrCorrupt("record body")
 			}
-			off := base + offDelta
-			if off < fetchOffset {
-				continue
-			}
 			ts := baseTs + tsDelta
-			if attrs&attrLogAppendTime != 0 {
+			if tsType == kt.LogAppendTime {
 				ts = maxTs
+			}
+			var when time.Time // -1 (NO_TIMESTAMP) stays the zero time, not 1969
+			if baseTs >= 0 && ts >= 0 {
+				when = time.UnixMilli(ts)
 			}
 			res.Records = append(res.Records, kt.Record{
 				Topic: topic, Partition: partition, Offset: off,
-				Key: key, Value: val, Headers: hs, Timestamp: time.UnixMilli(ts),
+				Key: key, Value: val, Headers: hs, Timestamp: when, TimestampType: tsType,
 			})
+			res.Epochs = append(res.Epochs, epoch)
+			held += l
+			kept++
+		}
+		if stream != nil {
+			res.Retained += stream.retained
+		} else if kept > 0 {
+			res.Retained += int64(len(batch)) // records alias the fetch buffer
+		}
+		if stopped {
+			return res, nil
 		}
 		if end > res.Next {
 			res.Next = end
@@ -169,6 +348,7 @@ type BatchSpec struct {
 	FirstTimestamp  int64
 	Compression     int8
 	Control         bool
+	LogAppendTime   bool  // timestamp type LogAppendTime (attribute bit 3)
 	LastOffsetDelta int32 // 0 = max record OffsetDelta
 	Records         []BatchRecord
 	// Compress encodes the records section for codecs other than gzip (tests
@@ -219,6 +399,9 @@ func AppendBatch(dst []byte, s BatchSpec) []byte {
 	if s.Control {
 		attrs |= attrControl | attrTransactional
 	}
+	if s.LogAppendTime {
+		attrs |= attrLogAppendTime
+	}
 	e := &Encoder{b: dst}
 	e.Int64(s.BaseOffset)
 	lenPos := e.Placeholder32()
@@ -240,13 +423,16 @@ func AppendBatch(dst []byte, s BatchSpec) []byte {
 	return out
 }
 
-// ---------- consumer protocol (subscription / assignment v0) ----------
+// ---------- consumer protocol (subscription v1 / assignment v0) ----------
 
-// Subscription is the "consumer" protocol metadata a member sends in JoinGroup.
+// Subscription is the "consumer" protocol metadata a member sends in
+// JoinGroup. Version 1 adds the partitions the member owns, which
+// cooperative rebalancing needs.
 type Subscription struct {
 	Version  int16
 	Topics   []string
 	UserData []byte
+	Owned    map[string][]int32 // v1+
 }
 
 func (s Subscription) Encode() []byte {
@@ -257,10 +443,14 @@ func (s Subscription) Encode() []byte {
 		e.String(t)
 	}
 	e.BytesField(s.UserData)
+	if s.Version >= 1 {
+		encodeTopicPartitions(e, s.Owned)
+	}
 	return e.Bytes()
 }
 
-// DecodeSubscription reads the v0 prefix of any subscription version.
+// DecodeSubscription reads a subscription of any version; fields past
+// version 1 (generation, rack) are ignored.
 func DecodeSubscription(b []byte) (Subscription, error) {
 	d := NewDecoder(b)
 	s := Subscription{Version: d.Int16()}
@@ -272,7 +462,33 @@ func DecodeSubscription(b []byte) (Subscription, error) {
 	if d.Remaining() > 0 {
 		s.UserData = d.BytesField()
 	}
+	if s.Version >= 1 && d.Remaining() > 0 {
+		s.Owned = decodeTopicPartitions(d)
+	}
 	return s, d.Err()
+}
+
+func encodeTopicPartitions(e *Encoder, m map[string][]int32) {
+	names := make([]string, 0, len(m))
+	for t := range m {
+		names = append(names, t)
+	}
+	sort.Strings(names)
+	e.ArrayLen(len(names))
+	for _, t := range names {
+		e.String(t)
+		encodeInt32s(e, m[t])
+	}
+}
+
+func decodeTopicPartitions(d *Decoder) map[string][]int32 {
+	out := map[string][]int32{}
+	n := Count(d.ArrayLen(6))
+	for i := 0; i < n; i++ {
+		t := d.String()
+		out[t] = append(out[t], decodeInt32s(d)...)
+	}
+	return out
 }
 
 // Assignment is the "consumer" protocol assignment a member receives in SyncGroup.

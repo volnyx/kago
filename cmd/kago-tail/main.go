@@ -50,10 +50,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() == 0 {
-		return fmt.Errorf("usage: kago-tail [flags] topic [topic...]")
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: kago-tail [flags] topic (one consumer reads one topic)")
 	}
-	cfg := kago.Config{Brokers: strings.Split(*brokers, ","), Topics: fs.Args(), GroupID: *group, ClientID: "kago-tail", MaxWorkers: *workers}
+	cfg := kago.Config{Brokers: strings.Split(*brokers, ","), Topic: fs.Arg(0), GroupID: *group, ClientID: "kago-tail", MaxWorkers: *workers,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	if *group == "" {
 		cfg.GroupID = fmt.Sprintf("kago-tail-%d", rand.Int64())
 		cfg.Offsets = noStore{}

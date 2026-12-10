@@ -1,7 +1,7 @@
 # Three combined broker/controller KRaft nodes for the 3-broker integration tests:
 #   make integration-3
 x-kafka: &kafka
-  image: apache/kafka:4.0.0
+  image: ${KAFKA_IMAGE:-apache/kafka:4.0.0}
   healthcheck:
     test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
     interval: 2s

@@ -118,6 +118,7 @@ func (b *Budget) notifyLocked() {
 type Batch struct {
 	Gen     int32
 	Records []kt.Record
+	Epochs  []int32 // leader epoch of each record's batch (may be nil)
 	Bytes   int64
 }
 

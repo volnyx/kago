@@ -44,7 +44,7 @@ func (c *classic) Join(ctx context.Context) (Assignment, error) {
 func (c *classic) Heartbeat(ctx context.Context) error {
 	m := c.m
 	var resp wire.HeartbeatResponse
-	err := m.coord.do(ctx, &wire.HeartbeatRequest{GroupID: m.opts.GroupID, GenerationID: m.generation, MemberID: m.memberID}, &resp,
+	err := m.coord.do(ctx, &wire.HeartbeatRequest{GroupID: m.opts.GroupID, GenerationID: m.generation, MemberID: m.memberID, GroupInstanceID: m.instanceID()}, &resp,
 		func() wire.ErrorCode { return resp.ErrorCode })
 	if err == nil && resp.ErrorCode != wire.None {
 		err = codeErr(resp.ErrorCode, "Heartbeat")
@@ -56,7 +56,7 @@ func (c *classic) Heartbeat(ctx context.Context) error {
 func (c *classic) Leave(ctx context.Context) error {
 	m := c.m
 	var resp wire.LeaveGroupResponse
-	if err := m.coord.do(ctx, &wire.LeaveGroupRequest{GroupID: m.opts.GroupID, Members: []wire.LeaveGroupMember{{MemberID: m.memberID}}},
+	if err := m.coord.do(ctx, &wire.LeaveGroupRequest{GroupID: m.opts.GroupID, Members: []wire.LeaveGroupMember{{MemberID: m.memberID, GroupInstanceID: m.instanceID()}}},
 		&resp, func() wire.ErrorCode { return resp.ErrorCode }); err != nil {
 		return err
 	}

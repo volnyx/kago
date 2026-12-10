@@ -52,8 +52,10 @@ type Rec struct {
 
 // BatchOpts shapes one produced batch.
 type BatchOpts struct {
-	Gzip    bool
-	Control bool
+	Gzip          bool
+	Control       bool
+	NoTimestamp   bool // producer set no timestamp (-1)
+	LogAppendTime bool // the topic uses message.timestamp.type=LogAppendTime
 	// Codec stamps another compression codec ID; Compress produces its bytes.
 	Codec    int8
 	Compress func([]byte) []byte
@@ -87,6 +89,31 @@ type broker struct {
 	throttle time.Duration
 	stalled  bool
 	fetches  []time.Time
+	garbage  []Garbage // corrupt the next responses, one per entry
+}
+
+// Garbage is a broken response a broker sends instead of the real one.
+type Garbage int
+
+const (
+	WrongCorrelation Garbage = iota + 1 // a well-formed frame with the wrong correlation ID
+	TruncatedFrame                      // half a frame, then the connection closes
+	HugeSize                            // a size prefix of 1.1 GiB ("HTTP"), then close
+)
+
+// PendingGarbage returns how many injected broken responses broker id has
+// not sent yet.
+func (c *Cluster) PendingGarbage(id int32) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.brokers[id].garbage)
+}
+
+// InjectGarbage makes broker id answer its next len(g) requests with g.
+func (c *Cluster) InjectGarbage(id int32, g ...Garbage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.brokers[id].garbage = append(c.brokers[id].garbage, g...)
 }
 
 // Cluster is a running fake cluster.
@@ -254,7 +281,12 @@ func (c *Cluster) ProduceBatch(topic string, part int32, opts BatchOpts, recs ..
 	if p == nil {
 		panic(fmt.Sprintf("kfake: unknown partition %s-%d", topic, part))
 	}
-	spec := wire.BatchSpec{BaseOffset: p.hw, LeaderEpoch: p.epoch, FirstTimestamp: time.Now().UnixMilli(), Control: opts.Control, LastOffsetDelta: opts.LastOffsetDelta}
+	ts := time.Now().UnixMilli()
+	if opts.NoTimestamp {
+		ts = -1
+	}
+	spec := wire.BatchSpec{BaseOffset: p.hw, LeaderEpoch: p.epoch, FirstTimestamp: ts, Control: opts.Control, LastOffsetDelta: opts.LastOffsetDelta,
+		LogAppendTime: opts.LogAppendTime}
 	if opts.Gzip {
 		spec.Compression = wire.CompressionGzip
 	}
@@ -315,6 +347,15 @@ func (c *Cluster) AddPartitions(topic string, total int32) {
 	for int32(len(c.topics[topic])) < total {
 		c.topics[topic] = append(c.topics[topic], &partition{leader: int32(len(c.topics[topic]) % len(c.brokers))})
 	}
+	c.signalLocked()
+}
+
+// DeleteTopic removes a topic and its data; Metadata then reports
+// UNKNOWN_TOPIC_OR_PARTITION for it.
+func (c *Cluster) DeleteTopic(topic string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.topics, topic)
 	c.signalLocked()
 }
 
@@ -573,9 +614,29 @@ func (c *Cluster) serve(b *broker, nc net.Conn) {
 		if !c.waitUnstalled(b, nc) {
 			return
 		}
+		c.mu.Lock()
+		var g Garbage
+		if len(b.garbage) > 0 {
+			g, b.garbage = b.garbage[0], b.garbage[1:]
+		}
+		c.mu.Unlock()
 		e := wire.NewEncoder(nil)
-		wire.AppendResponseFrame(e, h.CorrID, resp)
-		if _, err := nc.Write(e.Bytes()); err != nil {
+		switch g {
+		case WrongCorrelation:
+			wire.AppendResponseFrame(e, h.CorrID+1000, resp)
+		default:
+			wire.AppendResponseFrame(e, h.CorrID, resp)
+		}
+		out := e.Bytes()
+		switch g {
+		case TruncatedFrame:
+			nc.Write(out[:len(out)/2])
+			return
+		case HugeSize:
+			nc.Write([]byte("HTTP/1.1 400 Bad Request\r\n"))
+			return
+		}
+		if _, err := nc.Write(out); err != nil {
 			return
 		}
 	}

@@ -3,6 +3,8 @@ package kago
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"runtime"
 	"sort"
 	"strings"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/volnyx/kago/internal/kfake"
 )
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func newFake(t *testing.T, brokers int, topics map[string]int32) *kfake.Cluster {
 	t.Helper()
@@ -24,11 +28,12 @@ func newFake(t *testing.T, brokers int, topics map[string]int32) *kfake.Cluster 
 }
 
 // fastConfig shortens every timer so failure scenarios run in seconds.
-func fastConfig(f *kfake.Cluster, group string, topics ...string) Config {
+func fastConfig(f *kfake.Cluster, group, topic string) Config {
 	return Config{
-		Brokers: f.Addrs(), GroupID: group, Topics: topics,
+		Brokers: f.Addrs(), GroupID: group, Topic: topic,
 		SessionTimeout: 1500 * time.Millisecond, HeartbeatInterval: 100 * time.Millisecond, RebalanceTimeout: 3 * time.Second,
 		CommitInterval: 100 * time.Millisecond, MaxUnavailable: 20 * time.Second, FetchMaxWait: 50 * time.Millisecond,
+		Logger: quiet,
 	}
 }
 
@@ -232,4 +237,53 @@ func goroutineCheck(t *testing.T) func() {
 			t.Fatalf("leaked %d goroutines (%d -> %d):\n%s", len(kago), before, runtime.NumGoroutine(), strings.Join(kago, "\n\n"))
 		}
 	}
+}
+
+func (l *eventLog) countLocked(k EventKind) int {
+	n := 0
+	for _, e := range l.es {
+		if e.Kind == k {
+			n++
+		}
+	}
+	return n
+}
+
+// ownedSet follows OnAssigned and OnRevoked, which under cooperative
+// rebalancing report only the partitions that change hands.
+type ownedSet struct {
+	mu  sync.Mutex
+	set map[TopicPartition]bool
+}
+
+func trackOwned(cfg *Config) *ownedSet {
+	o := &ownedSet{set: map[TopicPartition]bool{}}
+	prevA, prevR := cfg.OnAssigned, cfg.OnRevoked
+	cfg.OnAssigned = func(ctx context.Context, tps []TopicPartition) {
+		o.mu.Lock()
+		for _, tp := range tps {
+			o.set[tp] = true
+		}
+		o.mu.Unlock()
+		if prevA != nil {
+			prevA(ctx, tps)
+		}
+	}
+	cfg.OnRevoked = func(ctx context.Context, tps []TopicPartition) {
+		o.mu.Lock()
+		for _, tp := range tps {
+			delete(o.set, tp)
+		}
+		o.mu.Unlock()
+		if prevR != nil {
+			prevR(ctx, tps)
+		}
+	}
+	return o
+}
+
+func (o *ownedSet) n() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.set)
 }

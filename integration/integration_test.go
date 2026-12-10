@@ -47,8 +47,19 @@ func docker(t *testing.T, stdin string, args ...string) string {
 	return string(out)
 }
 
+// kafkaTool runs one of the image's command-line tools. Apache images keep
+// them in /opt/kafka/bin with a .sh suffix; the Kafka 2.4 image (Confluent
+// Platform 5.4) in /usr/bin without one, and its console producer still takes
+// --broker-list (KIP-499 arrived in 2.5): KAGO_LEGACY_TOOLS=1 selects that.
 func kafkaTool(t *testing.T, container, stdin, tool string, args ...string) string {
-	return docker(t, stdin, append([]string{"exec", "-i", container, "/opt/kafka/bin/" + tool, "--bootstrap-server", "localhost:9092"}, args...)...)
+	path, flag := "/opt/kafka/bin/"+tool, "--bootstrap-server"
+	if os.Getenv("KAGO_LEGACY_TOOLS") == "1" {
+		path = "/usr/bin/" + strings.TrimSuffix(tool, ".sh")
+		if tool == "kafka-console-producer.sh" {
+			flag = "--broker-list"
+		}
+	}
+	return docker(t, stdin, append([]string{"exec", "-i", container, path, flag, "localhost:9092"}, args...)...)
 }
 
 func createTopic(t *testing.T, container, topic string, parts, rf int) {
@@ -104,7 +115,7 @@ type run struct {
 
 func start(t *testing.T, group, topic string, h kago.Handler, mod func(*kago.Config)) *run {
 	t.Helper()
-	cfg := kago.Config{Brokers: brokers(), GroupID: group, Topics: []string{topic},
+	cfg := kago.Config{Brokers: brokers(), GroupID: group, Topic: topic,
 		SessionTimeout: 10 * time.Second, HeartbeatInterval: time.Second, CommitInterval: 500 * time.Millisecond, MaxUnavailable: 2 * time.Minute}
 	if mod != nil {
 		mod(&cfg)
@@ -172,6 +183,20 @@ func TestSingleConsume(t *testing.T) {
 	s := &sink{seen: map[string]int{}}
 	start(t, "g-"+topic, topic, s, nil)
 	eventually(t, 60*time.Second, "all records", func() bool { return s.covers(vals) })
+}
+
+// Two consumers of different topics share one group ID: the leader assigns
+// every member's topic, and both topics are consumed completely.
+func TestSingleSharedGroupTwoTopics(t *testing.T) {
+	group, a, b := uniq(t), uniq(t)+"-a", uniq(t)+"-b"
+	createTopic(t, "kago-kafka", a, 3, 1)
+	createTopic(t, "kago-kafka", b, 2, 1)
+	va := produce(t, "kago-kafka", a, "a", 30)
+	vb := produce(t, "kago-kafka", b, "b", 20)
+	sa, sb := &sink{seen: map[string]int{}}, &sink{seen: map[string]int{}}
+	start(t, group, a, sa, nil)
+	start(t, group, b, sb, nil)
+	eventually(t, 60*time.Second, "both topics consumed", func() bool { return sa.covers(va) && sb.covers(vb) })
 }
 
 func TestSingleResumeFromSavedOffsets(t *testing.T) {

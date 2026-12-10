@@ -1,8 +1,10 @@
 # Single-node KRaft broker for the real-broker integration tests:
-#   make integration
+#   make integration            (Kafka 4.0)
+#   make integration-matrix     (2.4 via docker-compose.2.4.yml, then 3.9, 4.0, 4.4)
+# KAFKA_IMAGE picks the apache/kafka version (3.7 or later).
 services:
   kafka:
-    image: apache/kafka:4.0.0
+    image: ${KAFKA_IMAGE:-apache/kafka:4.0.0}
     container_name: kago-kafka
     ports: ["9092:9092"]
     environment:

@@ -6,14 +6,9 @@ import (
 	"io"
 )
 
-// gzipCodec decodes gzip batches with the standard library.
+// gzipCodec decodes gzip batches with the standard library, as a stream.
 type gzipCodec struct{}
 
-func (gzipCodec) Decompress(src []byte) ([]byte, error) {
-	r, err := gzip.NewReader(bytes.NewReader(src))
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	return io.ReadAll(io.LimitReader(r, maxDecompressed))
+func (gzipCodec) NewReader(src []byte) (io.Reader, error) {
+	return gzip.NewReader(bytes.NewReader(src))
 }

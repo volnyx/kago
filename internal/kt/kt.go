@@ -31,7 +31,28 @@ type Record struct {
 	Key       []byte
 	Value     []byte
 	Headers   []Header
-	Timestamp time.Time
+	Timestamp time.Time // zero when the producer set none (-1 on the wire)
+	// TimestampType says who set Timestamp: the producer (CreateTime) or the
+	// broker when it appended the batch (LogAppendTime).
+	TimestampType TimestampType
+}
+
+// TimestampType says where a record's timestamp came from.
+type TimestampType int8
+
+const (
+	CreateTime    TimestampType = iota // set by the producer
+	LogAppendTime                      // set by the broker (topic message.timestamp.type=LogAppendTime)
+)
+
+func (t TimestampType) String() string {
+	switch t {
+	case CreateTime:
+		return "CreateTime"
+	case LogAppendTime:
+		return "LogAppendTime"
+	}
+	return fmt.Sprintf("TimestampType(%d)", int(t))
 }
 
 // Generation identifies one membership generation of one member.
@@ -84,13 +105,15 @@ func (s State) String() string {
 	return fmt.Sprintf("State(%d)", int(s))
 }
 
-// Health is a point-in-time snapshot for probes and metrics.
+// Health answers one question, for readiness probes: can this consumer do
+// its work? Lag and buffered bytes are metrics, not health.
 type Health struct {
 	State       State
 	Since       time.Time
 	Coordinator bool             // reachable
 	Brokers     map[int32]bool   // reachable, per read broker
 	Parked      []TopicPartition // owned, but no leader yet
+	Missing     bool             // the topic does not exist (yet)
 }
 
 // EventKind says what changed.
@@ -106,6 +129,9 @@ const (
 	OffsetReset
 	HandlerTimeout
 	EventsDropped
+	MembershipLost        // no heartbeat succeeded for SessionTimeout: partitions released
+	TopicMissing          // a subscribed topic does not exist (yet)
+	AdvertisedUnreachable // a broker's advertised address cannot be dialled
 )
 
 func (k EventKind) String() string {
@@ -128,6 +154,12 @@ func (k EventKind) String() string {
 		return "HandlerTimeout"
 	case EventsDropped:
 		return "EventsDropped"
+	case MembershipLost:
+		return "MembershipLost"
+	case TopicMissing:
+		return "TopicMissing"
+	case AdvertisedUnreachable:
+		return "AdvertisedUnreachable"
 	}
 	return fmt.Sprintf("EventKind(%d)", int(k))
 }

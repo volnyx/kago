@@ -61,11 +61,10 @@ func TestTwoMembersRebalanceAtLeastOnce(t *testing.T) {
 	a := start(t, cfg, col)
 	eventually(t, 10*time.Second, "first batch", func() bool { return col.count() == 120 })
 	gen := f.Generation("g")
-	var assignedB atomic.Int32
 	cfgB := cfg
-	cfgB.OnAssigned = func(ctx context.Context, tps []TopicPartition) { assignedB.Store(int32(len(tps))) }
+	ownedB := trackOwned(&cfgB)
 	start(t, cfgB, col)
-	eventually(t, 10*time.Second, "two-member group", func() bool { return f.Stable("g", 2) && assignedB.Load() == 3 })
+	eventually(t, 10*time.Second, "two-member group", func() bool { return f.Stable("g", 2) && ownedB.n() == 3 })
 	if f.Generation("g") <= gen {
 		t.Fatal("adding a member must start a new generation")
 	}
@@ -74,7 +73,7 @@ func TestTwoMembersRebalanceAtLeastOnce(t *testing.T) {
 	if err := a.stop(t); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, 10*time.Second, "B takes over", func() bool { return f.Stable("g", 1) && assignedB.Load() == 6 })
+	eventually(t, 10*time.Second, "B takes over", func() bool { return f.Stable("g", 1) && ownedB.n() == 6 })
 	produce(f, "orders", 6, 20)
 	eventually(t, 10*time.Second, "everything consumed", func() bool { return col.count() == 360 })
 	coverage(t, col, f, "orders", 6)
@@ -159,14 +158,17 @@ func TestLeaderCrashRecoveryAndLeadershipReturn(t *testing.T) {
 func TestCoordinatorFailoverNoRebalance(t *testing.T) {
 	f := newFake(t, 3, map[string]int32{"orders": 3})
 	col := newCollector()
+	produce(f, "orders", 3, 1)
 	r := start(t, fastConfig(f, "g", "orders"), col)
 	ev := watch(r)
-	eventually(t, 10*time.Second, "stable", func() bool { return f.Stable("g", 1) && r.c.Health().Coordinator })
+	// Wait until offsets are loaded and records flow, not just until the
+	// group is stable: the move below must hit a running member.
+	eventually(t, 10*time.Second, "stable", func() bool { return f.Stable("g", 1) && r.c.Health().Coordinator && col.count() == 3 })
 	gen := f.Generation("g")
 	f.MoveCoordinator("g", 2, 700*time.Millisecond) // the old coordinator now answers NOT_COORDINATOR
 	time.Sleep(100 * time.Millisecond)
 	produce(f, "orders", 3, 5)
-	eventually(t, 600*time.Millisecond, "fetching continues while the coordinator loads", func() bool { return col.count() == 15 })
+	eventually(t, 600*time.Millisecond, "fetching continues while the coordinator loads", func() bool { return col.count() == 18 })
 	eventually(t, 5*time.Second, "coordinator found again", func() bool { return ev.has(CoordinatorFound) && ev.count(CoordinatorFound) >= 2 })
 	time.Sleep(300 * time.Millisecond)
 	if !ev.has(CoordinatorLost) {
@@ -175,7 +177,7 @@ func TestCoordinatorFailoverNoRebalance(t *testing.T) {
 	if g := f.Generation("g"); g != gen {
 		t.Fatalf("generation %d -> %d: coordinator failover inside the session timeout must not rebalance", gen, g)
 	}
-	eventually(t, 5*time.Second, "offsets saved via the new coordinator", func() bool { return f.Committed("g", "orders", 0) == 5 })
+	eventually(t, 5*time.Second, "offsets saved via the new coordinator", func() bool { return f.Committed("g", "orders", 0) == 6 })
 }
 
 func TestWholeClusterRestartSameConsumerCarriesOn(t *testing.T) {
@@ -242,7 +244,7 @@ func TestUnreachableAtStartupReturnsErrUnavailable(t *testing.T) {
 func TestLivenessIdleOutageDoesNotLeave(t *testing.T) {
 	f := newFake(t, 3, map[string]int32{"orders": 3})
 	cfg := fastConfig(f, "g", "orders")
-	cfg.RebalanceTimeout = 400 * time.Millisecond
+	cfg.SessionTimeout, cfg.RebalanceTimeout = 400*time.Millisecond, 400*time.Millisecond
 	r := start(t, cfg, newCollector())
 	ev := watch(r)
 	eventually(t, 10*time.Second, "stable", func() bool { return f.Stable("g", 1) })
@@ -267,7 +269,8 @@ func TestLivenessStuckHandlerLeavesGroup(t *testing.T) {
 		return nil
 	}
 	cfg := fastConfig(f, "g", "orders")
-	cfg.RebalanceTimeout = 300 * time.Millisecond
+	cfg.SessionTimeout, cfg.RebalanceTimeout = 300*time.Millisecond, 300*time.Millisecond
+	cfg.HeartbeatInterval = 50 * time.Millisecond
 	r := start(t, cfg, col)
 	ev := watch(r)
 	eventually(t, 5*time.Second, "handler timeout", func() bool { return ev.has(HandlerTimeout) })
@@ -422,15 +425,14 @@ func TestTypedJSONAndDecodeError(t *testing.T) {
 func TestPartitionCountChangeRejoins(t *testing.T) {
 	f := newFake(t, 2, map[string]int32{"orders": 2})
 	col := newCollector()
-	var assigned atomic.Int32
 	cfg := fastConfig(f, "g", "orders")
-	cfg.OnAssigned = func(ctx context.Context, tps []TopicPartition) { assigned.Store(int32(len(tps))) }
+	owned := trackOwned(&cfg)
 	tune := fastTune()
 	tune.metadataMaxAge = 200 * time.Millisecond
 	startTuned(t, cfg, tune, col)
-	eventually(t, 10*time.Second, "2 partitions", func() bool { return assigned.Load() == 2 })
+	eventually(t, 10*time.Second, "2 partitions", func() bool { return owned.n() == 2 })
 	f.AddPartitions("orders", 4)
-	eventually(t, 10*time.Second, "4 partitions", func() bool { return assigned.Load() == 4 })
+	eventually(t, 10*time.Second, "4 partitions", func() bool { return owned.n() == 4 })
 	f.Produce("orders", 3, kfake.Rec{Value: []byte("new")})
 	eventually(t, 5*time.Second, "new partition consumed", func() bool { return col.has("orders", 3, 0) })
 }

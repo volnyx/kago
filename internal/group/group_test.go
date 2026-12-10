@@ -20,14 +20,8 @@ import (
 // assignCounts runs an Assignor over topics given as partition counts and
 // regroups the result as member -> topic -> partitions.
 func assignCounts(a Assignor, ms []Member, counts map[string]int32) map[string]map[string][]int32 {
-	parts := map[string][]int32{}
-	for t, n := range counts {
-		for p := n - 1; p >= 0; p-- { // reversed: the assignor must sort
-			parts[t] = append(parts[t], p)
-		}
-	}
 	out := map[string]map[string][]int32{}
-	for id, tps := range a.Assign(ms, parts) {
+	for id, tps := range a.Assign(ms, counts) {
 		out[id] = map[string][]int32{}
 		for _, tp := range tps {
 			out[id][tp.Topic] = append(out[id][tp.Topic], tp.Partition)
@@ -43,18 +37,18 @@ func TestRangeAssignorTable(t *testing.T) {
 		parts   map[string]int32
 		want    map[string]map[string][]int32
 	}{
-		{"even", []Member{{"a", []string{"t"}}, {"b", []string{"t"}}}, map[string]int32{"t": 4},
+		{"even", []Member{{ID: "a", Topics: []string{"t"}}, {ID: "b", Topics: []string{"t"}}}, map[string]int32{"t": 4},
 			map[string]map[string][]int32{"a": {"t": {0, 1}}, "b": {"t": {2, 3}}}},
-		{"uneven: first gets extra", []Member{{"b", []string{"t"}}, {"a", []string{"t"}}, {"c", []string{"t"}}}, map[string]int32{"t": 7},
+		{"uneven: first gets extra", []Member{{ID: "b", Topics: []string{"t"}}, {ID: "a", Topics: []string{"t"}}, {ID: "c", Topics: []string{"t"}}}, map[string]int32{"t": 7},
 			map[string]map[string][]int32{"a": {"t": {0, 1, 2}}, "b": {"t": {3, 4}}, "c": {"t": {5, 6}}}},
-		{"more members than partitions", []Member{{"a", []string{"t"}}, {"b", []string{"t"}}, {"c", []string{"t"}}}, map[string]int32{"t": 2},
+		{"more members than partitions", []Member{{ID: "a", Topics: []string{"t"}}, {ID: "b", Topics: []string{"t"}}, {ID: "c", Topics: []string{"t"}}}, map[string]int32{"t": 2},
 			map[string]map[string][]int32{"a": {"t": {0}}, "b": {"t": {1}}, "c": {}}},
-		{"known flaw: first member takes the extra on every topic", []Member{{"a", []string{"x", "y"}}, {"b", []string{"x", "y"}}},
+		{"known flaw: first member takes the extra on every topic", []Member{{ID: "a", Topics: []string{"x", "y"}}, {ID: "b", Topics: []string{"x", "y"}}},
 			map[string]int32{"x": 3, "y": 3},
 			map[string]map[string][]int32{"a": {"x": {0, 1}, "y": {0, 1}}, "b": {"x": {2}, "y": {2}}}},
-		{"different subscriptions", []Member{{"a", []string{"x"}}, {"b", []string{"x", "y"}}}, map[string]int32{"x": 2, "y": 2},
+		{"different subscriptions", []Member{{ID: "a", Topics: []string{"x"}}, {ID: "b", Topics: []string{"x", "y"}}}, map[string]int32{"x": 2, "y": 2},
 			map[string]map[string][]int32{"a": {"x": {0}}, "b": {"x": {1}, "y": {0, 1}}}},
-		{"unknown topic", []Member{{"a", []string{"gone"}}}, map[string]int32{},
+		{"unknown topic", []Member{{ID: "a", Topics: []string{"gone"}}}, map[string]int32{},
 			map[string]map[string][]int32{"a": {}}},
 	}
 	for _, c := range cases {

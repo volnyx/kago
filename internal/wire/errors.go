@@ -117,7 +117,21 @@ func (c ErrorCode) Class() Class {
 
 // Fatal returns a *kt.Error for a fatal code, tagged with the operation.
 func Fatal(code ErrorCode, op string, msg string) error {
+	if h := fatalHints[code]; h != "" {
+		if msg != "" {
+			msg += "; "
+		}
+		msg += h
+	}
 	return &kt.Error{Code: int16(code), Name: code.String(), Op: op, Msg: msg}
+}
+
+// fatalHints turn the fatal codes users most often cause by configuration
+// into an actionable message.
+var fatalHints = map[ErrorCode]string{
+	FencedInstanceID:          "another consumer is running with the same Config.InstanceID; every process needs its own (for example the pod name)",
+	InvalidSessionTimeout:     "the broker rejected SessionTimeout; it must lie within the broker's group.min.session.timeout.ms and group.max.session.timeout.ms (6s to 30m by default)",
+	InconsistentGroupProtocol: "group members use different assignors (Config.Assignor) or protocol types; every member of a group must share one",
 }
 
 // KafkaError wraps a non-fatal error code returned by a broker.

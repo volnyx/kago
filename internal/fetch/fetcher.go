@@ -3,6 +3,7 @@ package fetch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/volnyx/kago/internal/cluster"
 	"github.com/volnyx/kago/internal/conn"
 	"github.com/volnyx/kago/internal/kt"
+	"github.com/volnyx/kago/internal/obs"
 	"github.com/volnyx/kago/internal/wire"
 )
 
@@ -84,11 +86,19 @@ type Options struct {
 	MaxBytes          int32
 	PartitionMaxBytes int32
 	PerPartitionCap   int64
-	ResetTimestamp    int64 // wire.TimestampEarliest or wire.TimestampLatest
-	Budget            *Budget
-	Mailbox           *Mailbox
-	Logger            *slog.Logger
-	Now               func() time.Time
+	// MaxBatchBytes is how many record bytes one partition's decode holds at
+	// a time; past it, decoding stops at a record boundary and the next Fetch
+	// continues from the following offset (0 = 32 MiB).
+	MaxBatchBytes  int64
+	ResetTimestamp int64 // wire.TimestampEarliest or wire.TimestampLatest
+	Budget         *Budget
+	Mailbox        *Mailbox
+	Logger         *slog.Logger
+	Now            func() time.Time
+	// HighWatermark, when set, receives each partition's high watermark from
+	// every successful fetch response (for lag).
+	HighWatermark func(tp kt.TopicPartition, hw int64)
+	Metrics       *obs.Instruments // nil = no-op
 }
 
 type cmdKind int
@@ -129,6 +139,9 @@ type Fetcher struct {
 func Start(ctx context.Context, b *cluster.Broker, opts Options) *Fetcher {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if opts.Metrics == nil {
+		opts.Metrics = obs.New(nil, "", "")
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -261,11 +274,13 @@ func (f *Fetcher) loop() {
 		}
 		req := f.request(eligible, got)
 		var resp wire.FetchResponse
+		began := f.opts.Now()
 		err, c = f.interruptible(func(ctx context.Context) error {
 			return cc.DoTimeout(ctx, req, &resp, f.opts.MaxWait)
 		})
 		switch {
 		case err == nil:
+			f.opts.Metrics.Operation.Record(f.opts.Now().Sub(began).Seconds(), f.opts.Metrics.FetchAttrs())
 			if !f.process(cc, &resp, got) {
 				return
 			}
@@ -433,17 +448,25 @@ func (f *Fetcher) process(cc *conn.Conn, resp *wire.FetchResponse, reserved int6
 			}
 			switch pr.ErrorCode.Class() {
 			case wire.ClassNone:
+				if f.opts.HighWatermark != nil && pr.HighWatermark >= 0 {
+					f.opts.HighWatermark(tp, pr.HighWatermark)
+				}
 				if len(pr.Records) == 0 {
 					continue
 				}
-				res, err := wire.DecodeRecordSet(pr.Records, tp.Topic, tp.Partition, p.Offset)
+				res, err := wire.DecodeRecords(pr.Records, tp.Topic, tp.Partition, p.Offset,
+					wire.Limits{MaxBatchBytes: f.opts.MaxBatchBytes, MaxRecordBytes: f.opts.Budget.Cap()})
+				if errors.Is(err, wire.ErrRecordTooLarge) {
+					err = fmt.Errorf("kago: %s: a single record is larger than MaxBufferedBytes (%d bytes) and cannot be delivered within it; raise MaxBufferedBytes: %w",
+						tp, f.opts.Budget.Cap(), err)
+				}
 				if err != nil {
 					f.opts.Mailbox.Put(Report{Kind: FatalError, Fetcher: f, Broker: f.broker.ID, Err: err, Parts: f.remove([]kt.TopicPartition{tp})})
 					continue
 				}
 				if len(res.Records) > 0 {
 					pushed += res.Retained
-					p.Queue.Push(Batch{Gen: p.Gen, Records: res.Records, Bytes: res.Retained})
+					p.Queue.Push(Batch{Gen: p.Gen, Records: res.Records, Epochs: res.Epochs, Bytes: res.Retained})
 				}
 				p.Offset = res.Next
 			case wire.ClassOffset:
@@ -455,7 +478,7 @@ func (f *Fetcher) process(cc *conn.Conn, resp *wire.FetchResponse, reserved int6
 				f.opts.Mailbox.Put(Report{Kind: FatalError, Fetcher: f, Broker: f.broker.ID,
 					Err: wire.Fatal(pr.ErrorCode, "Fetch", tp.String()), Parts: f.remove([]kt.TopicPartition{tp})})
 			default:
-				f.opts.Logger.Warn("kago: fetch error, retrying", "partition", tp.String(), "err", pr.ErrorCode.String())
+				f.opts.Logger.Debug("kago: fetch error, retrying", "partition", tp.String(), "err", pr.ErrorCode.String())
 			}
 		}
 	}
@@ -478,7 +501,7 @@ func (f *Fetcher) process(cc *conn.Conn, resp *wire.FetchResponse, reserved int6
 			Parts: f.snapshot(reset)})
 	}
 	if resp.ErrorCode != wire.None {
-		f.opts.Logger.Warn("kago: fetch request error", "broker", f.broker.ID, "err", resp.ErrorCode.String())
+		f.opts.Logger.Debug("kago: fetch request error, retrying", "broker", f.broker.ID, "err", resp.ErrorCode.String())
 		f.sleep(100 * time.Millisecond)
 	}
 	return true

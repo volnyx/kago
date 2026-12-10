@@ -162,3 +162,28 @@ func TestCoordinatorMoveLoads(t *testing.T) {
 		t.Fatalf("old coordinator answered %v", hb.ErrorCode)
 	}
 }
+
+// The cooperative checker flags a partition handed to one member while
+// another still claims it, and a partition assigned twice.
+func TestCooperativeCheckerFlagsDoubleOwnership(t *testing.T) {
+	sub := func(owned map[string][]int32) []byte {
+		return wire.Subscription{Version: 1, Topics: []string{"t"}, Owned: owned}.Encode()
+	}
+	asg := func(ps ...int32) []byte { return wire.Assignment{Topics: map[string][]int32{"t": ps}}.Encode() }
+	g := &group{protocol: "cooperative-sticky", members: map[string]*member{
+		"a": {id: "a", metadata: sub(map[string][]int32{"t": {0, 1}})},
+		"b": {id: "b", metadata: sub(nil)},
+	}}
+	g.assignments = map[string][]byte{"a": asg(0), "b": asg()}
+	g.checkCooperative()
+	if len(g.violations) != 0 {
+		t.Fatalf("withholding a moving partition is legal: %v", g.violations)
+	}
+	g.assignments = map[string][]byte{"a": asg(0), "b": asg(1)}
+	g.checkCooperative()
+	g.assignments = map[string][]byte{"a": asg(0), "b": asg(0)}
+	g.checkCooperative()
+	if len(g.violations) < 2 {
+		t.Fatalf("breaches not flagged: %v", g.violations)
+	}
+}

@@ -1,5 +1,7 @@
 package wire
 
+import "io"
+
 // snappyCodec decodes Snappy batches in Kafka's xerial framing (magic header,
 // then length-prefixed Snappy blocks) or as a raw Snappy block.
 //
@@ -9,6 +11,6 @@ package wire
 // this file.
 type snappyCodec struct{}
 
-func (snappyCodec) Decompress([]byte) ([]byte, error) {
+func (snappyCodec) NewReader([]byte) (io.Reader, error) {
 	return nil, missingLibrary("Snappy", "github.com/klauspost/compress")
 }

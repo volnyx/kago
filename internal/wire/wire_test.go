@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"hash/crc32"
+	"io"
 	"reflect"
 	"runtime"
 	"testing"
@@ -363,7 +364,7 @@ func TestDecodeRecordSetUnsupportedCodecAndMagic(t *testing.T) {
 		t.Fatalf("want ErrUnsupportedCodec, got %v", err)
 	}
 	RegisterCodec(CompressionLZ4, identityCodec{})
-	defer func() { codecMu.Lock(); delete(codecs, CompressionLZ4); codecMu.Unlock() }()
+	defer RegisterCodec(CompressionLZ4, BuiltinCodec(CompressionLZ4))
 	if res, err := DecodeRecordSet(lz, "t", 0, 0); err != nil || len(res.Records) != 1 {
 		t.Fatalf("registered codec: %v %d", err, len(res.Records))
 	}
@@ -376,7 +377,7 @@ func TestDecodeRecordSetUnsupportedCodecAndMagic(t *testing.T) {
 
 type identityCodec struct{}
 
-func (identityCodec) Decompress(b []byte) ([]byte, error) { return b, nil }
+func (identityCodec) NewReader(b []byte) (io.Reader, error) { return bytes.NewReader(b), nil }
 
 func TestConsumerProtocol(t *testing.T) {
 	s := Subscription{Topics: []string{"a", "b"}}

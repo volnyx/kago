@@ -4,7 +4,9 @@
 package status
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -28,8 +30,52 @@ type Tracker struct {
 	reported    map[int32]bool              // brokers reported down and not yet reported up
 	routing     map[kt.TopicPartition]int32 // owned partition -> read broker (-1 = parked)
 
+	missing []string // subscribed topics that do not exist
+
 	state kt.State
 	since time.Time
+
+	log *slog.Logger // transitions are logged once each; nil = silent
+}
+
+// SetLogger makes the tracker log every transition once: broker down/up,
+// coordinator lost/found and state changes. Retry loops log at debug level,
+// so an outage produces a handful of lines instead of one per retry.
+func (t *Tracker) SetLogger(l *slog.Logger) {
+	t.mu.Lock()
+	t.log = l
+	t.mu.Unlock()
+}
+
+func (t *Tracker) logf(level slog.Level, msg string, args ...any) {
+	if t.log != nil {
+		t.log.Log(context.Background(), level, msg, args...)
+	}
+}
+
+// SetMissingTopics records subscribed topics that do not exist. A newly
+// missing topic emits TopicMissing; missing topics make the state Degraded,
+// never Unavailable, since the rest of the subscription keeps flowing.
+func (t *Tracker) SetMissingTopics(topics []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	was := map[string]bool{}
+	for _, m := range t.missing {
+		was[m] = true
+	}
+	var fresh []string
+	for _, m := range topics {
+		if !was[m] {
+			fresh = append(fresh, m)
+		}
+	}
+	t.missing = append([]string(nil), topics...)
+	sort.Strings(t.missing)
+	if len(fresh) > 0 {
+		sort.Strings(fresh)
+		t.emitLocked(kt.Event{Kind: kt.TopicMissing, Broker: -1, Err: fmt.Errorf("kago: subscribed topic(s) %v do not exist; waiting for them to be created", fresh)})
+	}
+	t.recomputeLocked()
 }
 
 // New returns a tracker. It starts Unavailable: nothing is reachable yet.
@@ -92,8 +138,10 @@ func (t *Tracker) SetCoordinator(ok bool, err error) {
 		t.coordinator = ok
 		if ok {
 			t.emitLocked(kt.Event{Kind: kt.CoordinatorFound, Broker: -1})
+			t.logf(slog.LevelInfo, "kago: group coordinator reachable")
 		} else {
 			t.emitLocked(kt.Event{Kind: kt.CoordinatorLost, Broker: -1, Err: err})
+			t.logf(slog.LevelWarn, "kago: group coordinator lost", "err", err)
 		}
 	}
 	t.recomputeLocked()
@@ -116,9 +164,11 @@ func (t *Tracker) SetBroker(id int32, ok bool, err error) {
 	case !ok && !t.reported[id]:
 		t.reported[id] = true
 		t.emitLocked(kt.Event{Kind: kt.BrokerDown, Broker: id, Err: err})
+		t.logf(slog.LevelWarn, "kago: broker down", "broker", id, "err", err)
 	case ok && t.reported[id]:
 		delete(t.reported, id)
 		t.emitLocked(kt.Event{Kind: kt.BrokerUp, Broker: id})
+		t.logf(slog.LevelInfo, "kago: broker back", "broker", id)
 	}
 	t.recomputeLocked()
 }
@@ -157,7 +207,7 @@ func (t *Tracker) SetRouting(byBroker map[int32][]kt.TopicPartition, parked []kt
 
 func (t *Tracker) recomputeLocked() {
 	s := kt.Healthy
-	if !t.coordinator || len(t.parkedLocked()) > 0 {
+	if !t.coordinator || len(t.parkedLocked()) > 0 || len(t.missing) > 0 {
 		s = kt.Degraded
 	}
 	for _, ok := range t.brokers {
@@ -169,6 +219,11 @@ func (t *Tracker) recomputeLocked() {
 		s = kt.Unavailable
 	}
 	if s != t.state {
+		level := slog.LevelWarn
+		if s == kt.Healthy {
+			level = slog.LevelInfo
+		}
+		t.logf(level, "kago: consumer state changed", "from", t.state.String(), "to", s.String())
 		t.state = s
 		t.since = t.now()
 	}
@@ -210,7 +265,8 @@ func (t *Tracker) parkedLocked() []kt.TopicPartition {
 func (t *Tracker) Health() kt.Health {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	h := kt.Health{State: t.state, Since: t.since, Coordinator: t.coordinator, Brokers: map[int32]bool{}, Parked: t.parkedLocked()}
+	h := kt.Health{State: t.state, Since: t.since, Coordinator: t.coordinator, Brokers: map[int32]bool{}, Parked: t.parkedLocked(),
+		Missing: len(t.missing) > 0}
 	for id, ok := range t.brokers {
 		h.Brokers[id] = ok
 	}
