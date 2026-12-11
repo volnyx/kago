@@ -4,7 +4,7 @@ kago is a native Go Kafka consumer-group client: topic-centric (one consumer rea
 
 ## Design doc and how work is versioned
 
-- The design doc is the source of truth. It is a Claude Doc at https://claude.ai/artifact/UhVW59o5aeZ6TognYZ4QZ6. `docs/design.md` is a read-only snapshot of rev 136 (version 96); its diagrams are placeholders. The code currently matches rev 136.
+- The design doc is the source of truth. It is a Claude Doc at https://claude.ai/artifact/UhVW59o5aeZ6TognYZ4QZ6. `docs/design.md` is a read-only snapshot of rev 140 (version 96); its diagrams are placeholders. The code currently matches rev 140.
 - Every version goes through the same cycle:
   1. Nia confirms a doc version.
   2. The code is built from that doc only.

@@ -1,4 +1,4 @@
-# Deviations from the design doc (rev 136, version 96)
+# Deviations from the design doc (rev 140, version 96)
 
 Each entry gives the doc section, what the doc says, what the code does, and
 why. Entries marked **doc should change** or **doc decision** need a decision
@@ -29,6 +29,8 @@ Numbers are stable across iterations; gaps are resolved entries.
   through `klauspost/compress` and `pierrec/lz4`.
 - 27 (`Codec` shape): the doc now gives the interface, the concurrency rule
   and the `Close` rule, and the code follows it.
+- 37 (raw Snappy blocks): doc rev 140 names both framings and says a block
+  decodes whole, with a declared length Snappy cannot produce rejected.
 
 ## 3. Fetch `max_bytes` is the budget reservation, not `FetchMaxBytes` (doc should change)
 
@@ -172,7 +174,10 @@ Numbers are stable across iterations; gaps are resolved entries.
   meet "no allocation larger than the input" literally: a valid stream needs
   its decode window (Zstd up to the 32 MiB cap, LZ4 up to 4 MiB blocks) or, for
   a raw Snappy block, its declared length. Those are bounded instead: Zstd by
-  the window cap (`TestZstdWindowOverCapIsCorrupt`), Snappy by entry 37.
+  the window cap (`TestZstdWindowOverCapIsCorrupt`), Snappy by its length
+  bound (`TestSnappyDeclaredLengthOverRatioIsCorrupt`). The Snappy block
+  buffer is scratch like a decode window: not counted against
+  `MaxBufferedBytes`, at most 22 times the fetched bytes, not pooled over 1 MiB.
 
 ## 16. Backoff jitter has a floor
 
@@ -428,30 +433,9 @@ Numbers are stable across iterations; gaps are resolved entries.
 - **Code does:** `kago-tail [flags] topic`, following `Config.Topic`; it
   logs to a discard logger unless `-v`.
 
-## 37. Raw Snappy blocks are accepted, and decoded a block at a time
-
-- **Section:** Protocol layer, RecordBatch decoding, item 6 ("Snappy in
-  Kafka's xerial framing"); item 7 (streamed, never inflated whole).
-- **Code does:** a records section that starts with the xerial magic is read
-  block by block (each block at most what the producer framed, 32 KiB from
-  the Java producer). Any other Snappy section is taken as one raw Snappy
-  block, which is what librdkafka writes (its golden batch has no xerial
-  header). Each block is decoded whole into a pooled buffer, then streamed to
-  the record decoder; a block whose declared length is more than 22 times its
-  size plus 32 bytes (more than Snappy can encode) is a corrupt batch before
-  anything is allocated (`TestSnappyDeclaredLengthOverRatioIsCorrupt`).
-- **Why:** Snappy's block format has no streaming decoder: a block is the
-  smallest unit. Without raw blocks, every librdkafka (confluent-kafka-go,
-  kcat, rdkafka-based) Snappy producer would fail.
-- **Not counted:** the block buffer is scratch, like a Zstd or LZ4 window,
-  and is not counted against `MaxBufferedBytes`; the records decoded from it
-  are. It is at most one batch's records section (librdkafka's `batch.size`,
-  1 MB by default), and never more than 22 times the fetched bytes. Buffers
-  over 1 MiB are not pooled.
-- **Doc should say:** both framings, and that a raw block decodes whole.
-
 ## Progress note
 
-Version 96: all five "This version" items of doc rev 136 are implemented.
+Version 96: all five "This version" items of doc rev 136 are implemented;
+rev 140 adds the raw Snappy wording the build needed (old entry 37).
 gzip, Snappy (xerial and raw), LZ4 and Zstd are built in, and the golden
 batches come from real producers.
