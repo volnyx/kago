@@ -358,13 +358,13 @@ func TestDecodeRecordSetGzip(t *testing.T) {
 func TestDecodeRecordSetUnsupportedCodecAndMagic(t *testing.T) {
 	set := AppendBatch(nil, BatchSpec{BaseOffset: 0, Records: recs(1)})
 	lz := append([]byte{}, set...)
-	lz[attrOffset+1] |= byte(CompressionLZ4)
+	lz[attrOffset+1] |= 5 // a codec ID Kafka does not define
 	binary.BigEndian.PutUint32(lz[crcOffset:], crc32.Checksum(lz[attrOffset:], castagnoli))
 	if _, err := DecodeRecordSet(lz, "t", 0, 0); !errors.Is(err, ErrUnsupportedCodec) {
 		t.Fatalf("want ErrUnsupportedCodec, got %v", err)
 	}
-	RegisterCodec(CompressionLZ4, identityCodec{})
-	defer RegisterCodec(CompressionLZ4, BuiltinCodec(CompressionLZ4))
+	RegisterCodec(5, identityCodec{})
+	defer RegisterCodec(5, nil)
 	if res, err := DecodeRecordSet(lz, "t", 0, 0); err != nil || len(res.Records) != 1 {
 		t.Fatalf("registered codec: %v %d", err, len(res.Records))
 	}

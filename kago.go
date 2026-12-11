@@ -248,28 +248,24 @@ var (
 )
 
 // ErrUnsupportedCodec is wrapped by Run's error when a batch uses a
-// compression codec this build cannot decode.
+// compression codec ID Kafka does not define, or one removed with
+// RegisterCodec(id, nil). All four Kafka codecs are built in.
 var ErrUnsupportedCodec = wire.ErrUnsupportedCodec
 
 // ErrUnavailable is returned by Run once nothing could be fetched for MaxUnavailable.
 var ErrUnavailable = kt.ErrUnavailable
 
 // Codec decompresses one RecordBatch records section as a stream: kago reads
-// it record by record and never inflates a whole batch. gzip is built in;
-// Snappy, LZ4 and Zstd have their slots ready but need their libraries (see
-// DEVIATIONS.md); RegisterCodec replaces any of them. NewReader is called
-// from several goroutines at once and must be safe for that.
+// it record by record and never inflates a whole batch. All four Kafka codecs
+// are built in, so nothing needs registering: gzip, Snappy (xerial framing or a
+// raw block) and Zstd through klauspost/compress, LZ4 frames through
+// pierrec/lz4. RegisterCodec replaces one, for example to wrap it with
+// instrumentation.
 //
-// For gzip topics, registering klauspost/compress's reader is recommended (it
-// inflates about 1.6 times as fast as the standard library):
-//
-//	type fastGzip struct{}
-//
-//	func (fastGzip) NewReader(src []byte) (io.Reader, error) {
-//		return kgzip.NewReader(bytes.NewReader(src)) // github.com/klauspost/compress/gzip
-//	}
-//
-//	func init() { kago.RegisterCodec(kago.CodecGzip, fastGzip{}) }
+// NewReader is called from several goroutines at once and must be safe for
+// that. When the returned reader is an io.Closer, kago closes it once it is
+// done with the batch, also when it stops mid-stream at MaxBatchBytes, so a
+// codec can reuse its decoders; kago never reads it after Close.
 type Codec = wire.Codec
 
 // Kafka compression codec IDs, for RegisterCodec.
@@ -280,7 +276,9 @@ const (
 	CodecZstd   int8 = wire.CompressionZstd
 )
 
-// RegisterCodec replaces the decompressor for a Kafka compression codec ID.
+// RegisterCodec replaces the decompressor for a Kafka compression codec ID;
+// call it at startup. A nil Codec removes it, so such batches fail with
+// ErrUnsupportedCodec.
 func RegisterCodec(id int8, c Codec) { wire.RegisterCodec(id, c) }
 
 // Delivery says when a record's offset may be saved.

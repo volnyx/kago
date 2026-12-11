@@ -3,9 +3,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"os"
 	"strings"
 	"sync"
@@ -14,11 +12,9 @@ import (
 
 	"github.com/IBM/sarama"
 	ckafka "github.com/confluentinc/confluent-kafka-go/v2/kafka"
-	kgzip "github.com/klauspost/compress/gzip"
 	gometrics "github.com/rcrowley/go-metrics"
 	skafka "github.com/segmentio/kafka-go"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/volnyx/kago"
 )
 
 // Each client runs with its own defaults, changed only where needed to read
@@ -28,7 +24,6 @@ func init() {
 	clients["sarama"] = runSarama
 	clients["kafkago"] = runKafkaGo
 	clients["confluent"] = runConfluent
-	clients["kago-kp"] = runKagoKlauspost
 }
 
 // Fairness switches for the other clients, set per run with the
@@ -187,19 +182,4 @@ func runConfluent(ctx context.Context, o opts, c *counters) error {
 		}
 	}
 	return nil
-}
-
-// kpGzip is a kago Codec backed by klauspost/compress, registered through the
-// public kago.RegisterCodec: what an application can do today to get the
-// faster inflate that franz-go, Sarama and kafka-go use.
-type kpGzip struct{}
-
-func (kpGzip) NewReader(src []byte) (io.Reader, error) {
-	return kgzip.NewReader(bytes.NewReader(src))
-}
-
-// runKagoKlauspost is kago on its defaults with klauspost gzip registered.
-func runKagoKlauspost(ctx context.Context, o opts, c *counters) error {
-	kago.RegisterCodec(kago.CodecGzip, kpGzip{})
-	return runKago(ctx, o, c)
 }

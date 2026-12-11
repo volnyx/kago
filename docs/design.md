@@ -1,5 +1,5 @@
 <!--
-Snapshot of the kago design doc (rev 116, version 95) exported from claude.ai on 2026-12-11.
+Snapshot of the kago design doc (rev 136, version 96) exported from claude.ai on 2026-12-11.
 The live doc is the source of truth: https://claude.ai/artifact/UhVW59o5aeZ6TognYZ4QZ6
 Two diagrams (architecture layers, group state machine) are placeholders here.
 Do not edit this copy to change the design; see CLAUDE.md.
@@ -22,7 +22,7 @@ kago is a topic-centric Kafka consumer-group client for Go: one consumer reads o
 - **Compatible from Kafka 2.4 onward:** 13 hand-written protocol APIs at pinned versions that every broker from 2.4 to the latest 4.x supports.
 - **One connection per broker, never per partition,** plus one for the group coordinator; pipelined, with deadlines and reconnect with backoff.
 - **Secure by configuration:** TLS (including client certificates) and SASL with PLAIN and SCRAM built in, other mechanisms pluggable.
-- **Every compression codec Kafka uses** (gzip, Snappy, LZ4, Zstd), decompressed as a stream so an oversized batch is refetched, never an error.
+- **Every compression codec Kafka uses** (gzip, Snappy, LZ4, Zstd), built in and decompressed as a stream so an oversized batch is refetched, never an error. A consumer cannot know in advance which codec a producer will use, so none is optional.
 - **A minimal, hard-to-misuse API:** a per-record `Handler`, generic decoding through one small `Decoder[T]`, and three required config fields.
 - **Concurrency inside one consumer:** one worker per assigned partition, capped by `MaxWorkers`, with strict ordering per partition.
 - **Bounded memory and fair prefetch:** a consumer-wide byte budget and a per-partition byte cap.
@@ -63,7 +63,7 @@ Records travel up the right side: fetchers fill per-partition queues, and worker
 | `internal/fetch` | Fetch loop per read broker, per-partition queues, byte budget | 1 per read broker |
 | `internal/cluster` | Metadata snapshot, broker pool | 1: refresher |
 | `internal/conn` | Framing, pipelining, timeouts, TLS, SASL | 2 per connection |
-| `internal/wire` | Codec, API structs, RecordBatch, compression codecs | None |
+| `internal/wire` | Codec, API structs, RecordBatch, compression codecs and their registry | None |
 | `cmd/kago-meta`, `cmd/kago-tail` | Demo CLIs | Their own main |
 
 ## Protocol layer (`internal/wire`)
@@ -120,7 +120,7 @@ A batch header is `baseOffset int64` · `batchLength int32` · `partitionLeaderE
 3. Verify **CRC-32C** (Castagnoli, `hash/crc32`) over attributes through the end of the batch.
 4. **Control batches** (attribute bit 5) carry transaction markers. Skip their records but still advance the position.
 5. After compaction a batch can hold fewer records than its offset span. The next position is `baseOffset + lastOffsetDelta + 1`, never `lastRecord.Offset + 1`.
-6. **Compression** is attribute bits 0–2. All four codecs Kafka uses are built in: gzip (stdlib), Snappy in Kafka's xerial framing and LZ4 frame format (`klauspost/compress`, `pierrec/lz4`), and Zstd (`klauspost/compress`). A `Codec` registry can replace any of them. A codec's NewReader is called from several goroutines at once and must be safe for that. Until klauspost/compress is built in, registering its gzip reader through RegisterCodec is the recommended setup: it inflates about 1.6 times as fast as the standard library, and the adapter is a few lines (shown under Configuration).
+6. **Compression** is attribute bits 0–2. All four codecs Kafka uses are built in, with nothing to import or configure: gzip, Snappy in Kafka's xerial framing and Zstd through `klauspost/compress`, and LZ4 frames through `pierrec/lz4`. These two modules are the core's only dependencies. They are there because a consumer cannot know which codec the next batch uses: producers and topic settings can change it at any time, so every codec must always be available. klauspost's gzip also inflates about 1.6 times as fast as the standard library's. A `Codec` registry can replace any codec. A codec's `NewReader` is called from several goroutines at once and must be safe for that. kago calls `Close` on the returned reader when it implements `io.Closer`, including when it stops mid-stream at `MaxBatchBytes`, so a codec can reuse its decoders. The built-in Zstd decoders are pooled that way and cap the decode window at 32 MiB: a frame asking for more is a corrupt batch. Only a codec ID Kafka does not define fails, with `ErrUnsupportedCodec`.
 7. **Decompression is streamed, record by record,** never inflated whole. Decoding stops at a record boundary once `MaxBatchBytes` (default 32 MiB) of records is held; those records are delivered, and the next Fetch starts at the following offset. Kafka returns the same batch (a fetch offset inside a batch is allowed), kago skips what it already delivered without keeping it, and continues. An oversized batch therefore costs repeated decompression, never an error. The only fatal case is a single record larger than `MaxBufferedBytes`, which cannot be delivered within the configured memory ceiling.
 8. **Timestamps:** a record carries `Timestamp` and `TimestampType` (`CreateTime` or `LogAppendTime`). Kafka's "no timestamp" sentinel `-1` decodes to the zero `time.Time`.
 9. Magic v0/v1 message sets are rejected; Kafka 4.0 removed those formats too (KIP-724).
@@ -483,6 +483,16 @@ func JSON[T any]() Decoder[T] // stdlib encoding/json
 // Drop logs a record whose handler kept failing and skips it. Use as Config.OnHandlerError.
 func Drop(ctx context.Context, r Record, err error) error
 
+// Codec decompresses one batch's records section as a stream. NewReader is called
+// from several goroutines at once; kago calls Close on the reader when it is an io.Closer.
+type Codec interface {
+	NewReader(src []byte) (io.Reader, error)
+}
+
+// RegisterCodec replaces the codec for a Kafka codec ID (CodecGzip, CodecSnappy,
+// CodecLZ4, CodecZstd); call it at startup. All four are built in; this replaces one.
+func RegisterCodec(id int8, c Codec)
+
 // Assignor plans which member gets which partitions (run by the group leader).
 type Assignor interface {
 	Name() string // protocol name, the same on every member
@@ -567,19 +577,7 @@ type Config struct {
 }
 ```
 
-**Faster gzip (recommended).** The built-in gzip uses the standard library. Registering `klauspost/compress`'s reader, once at startup, makes gzip topics decode about 1.6 times as fast, with no change to kago:
-
-```go
-import kgzip "github.com/klauspost/compress/gzip"
-
-type fastGzip struct{}
-
-func (fastGzip) NewReader(src []byte) (io.Reader, error) {
-	return kgzip.NewReader(bytes.NewReader(src))
-}
-
-func init() { kago.RegisterCodec(kago.CodecGzip, fastGzip{}) }
-```
+**Compression codecs.** All four are built in, so there is nothing to configure. `RegisterCodec` replaces one at startup, for example to wrap it with instrumentation.
 
 `New` checks the whole config at once and reports every problem together: `host:port` brokers, a non-empty topic, `HeartbeatInterval` below `SessionTimeout`, `RebalanceTimeout` at least `SessionTimeout`, `MaxBatchBytes` and `MaxBufferedPerPartition` within `MaxBufferedBytes`, no negative durations or sizes. It warns about session timeouts outside the broker's usual bounds and about static membership with a short session. A second `Run` call returns an error.
 
@@ -660,7 +658,7 @@ type Attrs []Attr // built once per partition or broker and reused: no allocatio
 type Attr struct{ Key, Value string }
 ```
 
-- **No dependencies, no adapters shipped.** Plugging in OpenTelemetry or Prometheus client\_golang is about 30 lines of user code; the README shows both.
+- **No metrics library dependency, no adapters shipped.** Plugging in OpenTelemetry or Prometheus client\_golang is about 30 lines of user code; the README shows both.
 - **Default `nil` means no metrics and no per-record cost:** the worker reads no clock and makes no metrics call per record. With an adapter set, the only per-record instrument is the handler time, messaging.process.duration, recorded exactly at one clock read per record: a record's end time is the next record's start, read again after a batch change or an offset save. Counts are added once per batch. How far behind a partition is comes from kago.consumer.lag and the broker, not from per-record timestamps. The adapter alone decides; there is no other switch.
 - **Names** follow OpenTelemetry's messaging conventions where they exist, pinned to one version since those conventions are still in development: `messaging.client.consumed.messages`, `messaging.process.duration`, `messaging.client.operation.duration`, with `messaging.system=kafka`, `messaging.destination.name`, `messaging.consumer.group.name`. Client internals use a `kago.` prefix: `kago.consumer.lag`, `kago.buffer.bytes`, `kago.rebalances`, `kago.broker.connected`, `kago.commit.duration`.
 - **Lag** is reported here, not in `Health()`: the latest high watermark minus the next offset to process, per partition. It is real-time but disappears with the pod; broker-side lag (committed offset versus log end, from tools such as Burrow or `kafka-consumer-groups.sh`) is the one to alert on when consumers may be down.
@@ -762,19 +760,19 @@ Each decision favours a smaller, provably correct core over throughput or featur
 | Decoding | One generic `Decoder[T]`, satisfied implicitly | Deserializer registry; decoder picked by type | Any type or func with `Decode` plugs in with no registration. Cost: a few nanoseconds per record. |
 | Handler errors | 1 retry by default, each failure logged, then stop; `OnHandlerError` can drop or dead-letter | Retry forever; skip silently | Transient failures pass and nothing is lost silently. Cost: a poison message stops the consumer unless `OnHandlerError` handles it. |
 | Outage visibility | `Health()`, `Events()`, logs, metrics; `ErrUnavailable` after `MaxUnavailable` | Return every transient error | Blips stay silent and real outages are loud. |
-| Observability | Metrics interface with no-op default; `slog`, `slog.Default()` unless set | Bundled Prometheus or OpenTelemetry adapters | No dependencies and any backend fits. Cost: about 30 lines of user code per backend. |
+| Observability | Metrics interface with no-op default; `slog`, `slog.Default()` unless set | Bundled Prometheus or OpenTelemetry adapters | No metrics library to depend on, and any backend fits. Cost: about 30 lines of user code per backend. |
 | Liveness clock | Duration of one `Handle` call; self-fencing after `SessionTimeout` without heartbeats | Time since the last poll | Waiting for data must not look like a stuck handler, and a cut-off member must stop. |
 | Stuck handler | Cancel the call at `RebalanceTimeout`; it fails through retries and `OnHandlerError`; leave the group only if it ignores its context for `SessionTimeout` more | Leave the group at once (Java) | One poison record should not move every partition of a healthy member, and leaving again on each new owner is a rebalance storm. Leaving stays for a goroutine that cannot be stopped. |
 | Record memory | Alias the fetch buffer | Copy each key and value | Zero allocations per record. Cost: one retained value pins its whole response. |
-| Compression | All four codecs built in, replaceable through `Codec` | gzip only | Any production topic decodes out of the box. Cost: two widely used dependencies (`klauspost/compress`, `pierrec/lz4`). |
+| Compression | All four codecs built in (`klauspost/compress`, `pierrec/lz4`), replaceable through `Codec` | gzip in the core, the rest in a companion module (one import) | A consumer cannot know which codec the next batch uses, and producers or topic settings can change it at any time, so a consumer missing one would stop in production. Every topic decodes out of the box. Cost: two widely used, well-maintained dependencies in the core. |
 | Exactly-once | Not supported | Transactions | Needs a transactional producer. |
 
 ## Testing strategy
 
 Every behaviour in this design has a test, run under the race detector. Most run against an in-process fake cluster that speaks the real protocol; real-broker tests run separately with Docker.
 
-- **Codec:** golden-byte tests for every request; round-trip tests for every response struct and the flexible-encoding primitives; golden Snappy (xerial), LZ4 and Zstd batches.
-- **Fuzzing:** `go test -fuzz` on `Decoder`, the RecordBatch parser and flexible decoding. Any input returns an error, never a panic, never an allocation larger than the input.
+- **Codec:** golden-byte tests for every request; round-trip tests for every response struct and the flexible-encoding primitives; an undefined codec ID fails with ErrUnsupportedCodec; golden gzip, Snappy (xerial), LZ4 and Zstd batches from the Java and librdkafka producers, every reader closed (also mid-stream), and a Zstd frame over the 32 MiB window cap rejected as corrupt.
+- **Fuzzing:** `go test -fuzz` on `Decoder`, the RecordBatch parser, flexible decoding and each codec's reader. Any input returns an error, never a panic, never an allocation larger than the input.
 - **Streaming decompression:** a batch larger than `MaxBatchBytes` is delivered in pieces through refetches, with no record lost or repeated; a single record larger than `MaxBufferedBytes` fails with an error naming the setting; a decompression bomb stays within memory.
 - **Connection:** a scripted fake broker on `net.Pipe` covers correlation-ID mismatches, oversized frames, missing responses, `ctx` cancellation, backoff reset, TLS server names and client certificates, SASL PLAIN and SCRAM with bad credentials and re-authentication.
 - **Fake cluster (`internal/kfake`):** the wire protocol over localhost TCP for all 13 APIs, several brokers, a coordinator with static-membership and cooperative semantics, a test-only produce path, and fault injection (kill and restart brokers, move leaders and the coordinator, stall or drop connections, throttle, garbage frames, every codec).
@@ -783,14 +781,14 @@ Every behaviour in this design has a test, run under the race detector. Most run
 - **Delivery and commits:** at-least-once and at-most-once under `Periodic` and `Instant`, including crash and rebalance cases; a stuck partition never delays other partitions' commits; `SkipRevokeCommit`; stale-generation saves rejected; committed leader epochs.
 - **Prefetch:** buffered memory within `MaxBufferedBytes` plus one response, compressed data included at its decoded size; a batch a worker releases before the fetcher has counted it never leaks budget; partitions decoded in parallel keep their order and stay within the budget; a hot partition does not starve others; `throttle_time_ms` honoured.
 - **Visibility:** `Health()`, `Events()`, logs and metrics during outages, missing topics and unreachable advertised addresses; `ErrUnavailable` after `MaxUnavailable`; a full `Events()` buffer never blocks; with no metrics set, the per-record path reads no clock and allocates nothing; a full-cluster outage logs a handful of lines, not a storm.
-- **Chaos (`TestChaos`, seeded and replayable):** 3 brokers, several consumers (static and dynamic, sharing a group across two topics), continuous production with gzip batches mixed in, random broker crashes, leader and coordinator moves, stalls, throttling, consumer crashes, rolling restarts, added partitions and garbage responses. Invariants: every record handled at least once, offsets strictly increasing within each ownership, commits never going backwards, memory within bounds, clean shutdown, no goroutine leaks. A 10-minute soak runs before each release.
-- **Real brokers** (`//go:build integration`, Docker Compose): Kafka **2.4, 3.9, 4.0 and the latest 4.x**, plaintext and SASL\_SSL. Consume, resume, offset reset, the restart test (`docker restart kafka` mid-stream with no missing records), a 3-broker crash and recovery, and a shared group across two topics. Test data comes from the image's console producer.
-- **Benchmarks:** RecordBatch decode, raw versus `Typed` + `JSON`, end-to-end throughput (ns/op, allocs/op).
+- **Chaos (`TestChaos`, seeded and replayable):** 3 brokers, several consumers (static and dynamic, sharing a group across two topics), continuous production with batches in all four codecs mixed in, random broker crashes, leader and coordinator moves, stalls, throttling, consumer crashes, rolling restarts, added partitions and garbage responses. Invariants: every record handled at least once, offsets strictly increasing within each ownership, commits never going backwards, memory within bounds, clean shutdown, no goroutine leaks. A 10-minute soak runs before each release.
+- **Real brokers** (`//go:build integration`, Docker Compose): Kafka **2.4, 3.9, 4.0 and the latest 4.x**, plaintext and SASL\_SSL. Consume, resume, offset reset, the restart test (`docker restart kafka` mid-stream with no missing records), a 3-broker crash and recovery, and a shared group across two topics. Test data comes from the image's console producer; the consume test runs once per codec.
+- **Benchmarks:** RecordBatch decode, raw versus `Typed` + `JSON`, end-to-end throughput (ns/op, allocs/op); the client comparison adds Snappy, LZ4 and Zstd workloads.
 - **Always on:** `-race`, `go vet`, and a goroutine count check after `Run` returns.
 
 ## Milestones
 
-Version 94 is built and verified; this version adds the fixes and decisions from the first benchmark and reliability runs.
+Version 95 is built and verified; this version builds all four codecs into the core, through klauspost/compress and pierrec/lz4, so every Kafka topic decodes with no setup.
 
 **Built and verified so far**
 
@@ -798,17 +796,15 @@ Version 94 is built and verified; this version adds the fixes and decisions from
 - Version 81: TLS, SASL (PLAIN, SCRAM), all codec wiring, `RetryAttempts`/`Backoff`/`OnHandlerError`, `Assignor` and `membership` interfaces, flexible-encoding primitives. Committed as `883d8dd`.
 - Overnight review, committed with version 94: leader assigns every member's topic, static membership, two-phase shutdown, self-fencing, missing-topic and advertised-listener handling, public `Assignor`, config validation, committed leader epochs, quieter logging, chaos testing.
 - Version 94: topic-centric API, cooperative-sticky by default, streaming decompression, `Delivery` and `CommitMode`, the metrics interface, `TimestampType`, the 2.4 floor and the real-broker matrix. Committed as `c934613`, with real-broker test fixes in `15e3f1e`. LZ4, Snappy and Zstd are not built yet.
+- Version 95: budget accounting with compressed data at its decoded size, no per-record cost without metrics, handler time as the only per-record metric, one wake-up per ready partition, cancelled stuck handlers, parallel decode, the klauspost gzip recommendation, Go 1.26 minimum. Committed as `de4bcfe`.
 
 **This version**
 
-1. **Budget accounting:** each decoded batch is counted against the fetch's reservation before it is queued, so a worker that releases a batch early can no longer leak budget. The leak stalled consumption for good with gzip and 48 partitions.
-2. **Compressed data within `MaxBufferedBytes`:** records count at their decoded size, the reservation is topped up without waiting, decoding stops at what is held, and one decompression arena serves a partition's batches in a response instead of one per batch.
-3. **Per-record cost:** with no metrics set, no clock read and no metrics call per record; with metrics, one clock read and one instrument (handler time) per record, counts once per batch, and no record-age histogram; stuck detection by call counter; record slices sized from batch headers (at most 16k records); records passed by pointer inside the worker.
-4. **Waking workers:** a newly ready partition wakes one idle worker, not all; with at least as many workers as partitions, turns have no quantum.
-5. **Stuck handlers:** a call past `RebalanceTimeout` is cancelled and fails through `RetryAttempts` and `OnHandlerError`; the member leaves the group only if the call is still running `SessionTimeout` later.
-6. **Parallel decode:** a response's partitions are decoded in parallel (at most GOMAXPROCS at a time) and queued in response order, sharing what the fetcher holds of the budget.
-7. **Faster gzip, recommended:** registering `klauspost/compress`'s gzip through `RegisterCodec`, with the adapter shown under Configuration; codecs must be safe for concurrent use.
-8. **Go 1.26 minimum,** up from 1.24 (no longer supported by Go); the benchmark module uses 1.27.
+1. **All four codecs built in:** gzip, Snappy (xerial framing) and Zstd through `klauspost/compress`, LZ4 frames through `pierrec/lz4`; nothing to import or configure. gzip moves from the standard library to klauspost, about 1.6 times as fast. These two modules are the core's only dependencies.
+2. **`Codec` interface final:** `NewReader(src []byte) (io.Reader, error)`, safe for concurrent use. kago calls `Close` on the reader when it implements `io.Closer`, also when it stops mid-stream at `MaxBatchBytes`, so a codec can reuse its decoders.
+3. **Zstd:** decoders pooled and returned on `Close`; the decode window is capped at 32 MiB, and a frame asking for more is a corrupt batch.
+4. **Unsupported codecs:** only a codec ID Kafka does not define fails, with `ErrUnsupportedCodec`.
+5. **Tests:** golden batches for each codec from the Java and librdkafka producers, fuzzing of each reader, the chaos test with all four codecs mixed in, a real-broker consume test per codec, and Snappy, LZ4 and Zstd cells in the client comparison benchmark.
 
 ## Open questions for review
 

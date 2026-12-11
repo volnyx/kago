@@ -22,3 +22,6 @@ coverage*
 # Benchmark and real-broker test output
 /bench/results/
 /test-results/
+
+# Local discussion notes (status, open decisions); never pushed
+/.notes/

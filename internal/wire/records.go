@@ -183,6 +183,17 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 	// arena (a small batch does not pin a whole chunk) and the bufio reader.
 	var ss streamSource
 	var counted int64 // ss.retained already added to res.Retained
+	// The codec reader of the batch being decoded. It is closed when its batch
+	// ends, decoding stops early or an error returns, so a codec can reuse
+	// its decoders.
+	var open io.Reader
+	closeOpen := func() {
+		if c, ok := open.(io.Closer); ok {
+			c.Close()
+		}
+		open = nil
+	}
+	defer closeOpen()
 	for len(set) >= 12 {
 		base := int64(binary.BigEndian.Uint64(set[0:8]))
 		blen := int32(binary.BigEndian.Uint32(set[batchLenOffset:12]))
@@ -235,7 +246,9 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			if !ok {
 				return res, fmt.Errorf("%w %d", ErrUnsupportedCodec, c)
 			}
+			closeOpen()
 			r, err := codec.NewReader(data)
+			open = r
 			if errors.Is(err, ErrUnsupportedCodec) {
 				return res, err
 			}
@@ -347,6 +360,7 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 		if stream != nil {
 			res.Retained += ss.retained - counted
 			counted = ss.retained
+			closeOpen()
 		} else if kept > 0 {
 			res.Retained += int64(len(batch)) // records alias the fetch buffer
 		}
@@ -378,8 +392,8 @@ type BatchSpec struct {
 	LogAppendTime   bool  // timestamp type LogAppendTime (attribute bit 3)
 	LastOffsetDelta int32 // 0 = max record OffsetDelta
 	Records         []BatchRecord
-	// Compress encodes the records section for codecs other than gzip (tests
-	// stamp any codec ID with it).
+	// Compress encodes the records section; nil means the standard library's
+	// gzip for CompressionGzip (tests stamp any codec ID with it).
 	Compress func([]byte) []byte
 }
 
@@ -413,14 +427,14 @@ func AppendBatch(dst []byte, s BatchSpec) []byte {
 		maxDelta = s.LastOffsetDelta
 	}
 	switch {
+	case s.Compression != CompressionNone && s.Compress != nil:
+		recs = s.Compress(recs)
 	case s.Compression == CompressionGzip:
 		var buf bytes.Buffer
 		w := gzip.NewWriter(&buf)
 		w.Write(recs)
 		w.Close()
 		recs = buf.Bytes()
-	case s.Compression != CompressionNone && s.Compress != nil:
-		recs = s.Compress(recs)
 	}
 	attrs := int16(s.Compression) & attrCompressionMask
 	if s.Control {

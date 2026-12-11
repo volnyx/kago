@@ -105,7 +105,22 @@ type Result struct {
 	GOMAXPROCS int     `json:"gomaxprocs"`      // CPUs Go used
 }
 
+// produceGolden writes kago's golden records with librdkafka; set by the
+// thirdparty build.
+var produceGolden func(args []string) error
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "produce-golden" {
+		if produceGolden == nil {
+			fmt.Fprintln(os.Stderr, "produce-golden needs the thirdparty build")
+			os.Exit(2)
+		}
+		if err := produceGolden(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "produce-golden:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 2 && os.Args[1] == "summarize" {
 		if err := summarize(os.Args[2], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "summarize:", err)

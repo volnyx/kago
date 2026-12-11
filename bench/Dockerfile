@@ -7,7 +7,7 @@ FROM ${JAVA_KAFKA_IMAGE} AS kafkadist
 
 FROM golang:1-bookworm AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY *.go ./
 COPY internal ./internal
 COPY bench ./bench
@@ -17,12 +17,11 @@ RUN go get github.com/twmb/franz-go/pkg/kgo@latest \
            github.com/IBM/sarama@latest \
            github.com/segmentio/kafka-go@latest \
            github.com/confluentinc/confluent-kafka-go/v2/kafka@latest \
-           github.com/klauspost/compress@latest \
  && go mod tidy \
  && CGO_ENABLED=1 go build -tags thirdparty -trimpath -o /out/bench . \
  && { go version; go list -m github.com/twmb/franz-go github.com/IBM/sarama \
         github.com/segmentio/kafka-go github.com/confluentinc/confluent-kafka-go/v2 \
-        github.com/klauspost/compress; } > /out/versions.txt
+        github.com/klauspost/compress github.com/pierrec/lz4/v4; } > /out/versions.txt
 
 FROM eclipse-temurin:21-jre-noble
 RUN apt-get update && apt-get install -y --no-install-recommends time \

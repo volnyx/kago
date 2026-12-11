@@ -11,7 +11,7 @@
 #   BUILD=0 IMAGE=kago-bench:exp bench/run.sh       # use an image built elsewhere
 #
 # A client may be given as label:client@ENV=V+ENV=V, to run a client under
-# its own label with extra environment, e.g. "kago-kp:kago-kp" or
+# its own label with extra environment, e.g. "kago-metrics:kago@KAGO_BENCH_METRICS=1" or
 # "kago-noclock:kago@KAGO_SOME_SWITCH=1".
 #
 # Results: bench/results/<timestamp>/summary.md (plus raw logs per run).
@@ -24,7 +24,7 @@ root="$(dirname "$here")"
 : "${JAVA_KAFKA_IMAGE:=apache/kafka:4.4.0}"  # Java client and tools
 : "${CLIENTS:=kago franz sarama kafkago confluent java}"
 # name:records:record-bytes:compression
-: "${WORKLOADS:=plain-512:2000000:512:none small-100:5000000:100:none gzip-512:1000000:512:gzip}"
+: "${WORKLOADS:=plain-512:2000000:512:none small-100:5000000:100:none gzip-512:1000000:512:gzip snappy-512:1000000:512:snappy lz4-512:1000000:512:lz4 zstd-512:1000000:512:zstd}"
 : "${REPS:=3}"
 : "${PARTITIONS:=12}"
 : "${CLIENT_CPUS:=2}"

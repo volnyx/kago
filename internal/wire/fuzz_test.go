@@ -1,7 +1,12 @@
 package wire
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/volnyx/kago/internal/codectest"
 )
 
 // FuzzDecoder feeds arbitrary bytes to every response decoder. Any input must
@@ -73,5 +78,34 @@ func FuzzFlexible(f *testing.F) {
 				}
 			}
 		}
+	})
+}
+
+// FuzzCodecs feeds arbitrary bytes to every built-in codec reader. Any input
+// must end in an error or EOF, never a panic; output is read up to a bound
+// because a valid stream may legitimately expand.
+func FuzzCodecs(f *testing.F) {
+	sample := appendRecords(bigRecs(20, 200))
+	for _, id := range codectest.All {
+		f.Add(codectest.Compress(id, sample))
+	}
+	f.Add(codectest.SnappyRaw(sample))
+	f.Add(codectest.ZstdStream(sample, 64<<20))
+	golden, _ := filepath.Glob(filepath.Join("testdata", "golden", "*.batch"))
+	for _, file := range golden {
+		if b, err := os.ReadFile(file); err == nil {
+			f.Add(b)
+		}
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		for _, id := range codectest.All {
+			r, err := BuiltinCodec(id).NewReader(b)
+			if err != nil {
+				continue
+			}
+			io.Copy(io.Discard, io.LimitReader(r, 64<<20))
+			r.(io.Closer).Close()
+		}
+		DecodeRecords(b, "t", 0, 0, Limits{MaxBatchBytes: 1 << 20})
 	})
 }

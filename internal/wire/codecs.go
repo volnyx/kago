@@ -19,12 +19,16 @@ const (
 // the stream record by record and stops at MaxBatchBytes, so a codec never
 // has to inflate a whole batch (and a decompression bomb costs CPU, not
 // memory). Only decompression is needed: kago never produces. NewReader is
-// called concurrently (partitions decode in parallel).
+// called concurrently (partitions decode in parallel). When the returned reader
+// is an io.Closer, kago closes it once it is done with the batch, also when it
+// stops mid-stream, so a codec can reuse its decoders; kago never reads it after
+// Close.
 type Codec interface {
 	NewReader(src []byte) (io.Reader, error)
 }
 
-// ErrUnsupportedCodec is wrapped when a batch uses a codec kago cannot decode.
+// ErrUnsupportedCodec is wrapped when a batch uses a codec ID Kafka does not
+// define (5-7), or one removed with RegisterCodec(id, nil).
 var ErrUnsupportedCodec = fmt.Errorf("wire: unsupported compression codec")
 
 // The built-in codecs, one per file (codec_gzip.go, codec_snappy.go,
@@ -57,13 +61,6 @@ func lookupCodec(id int8) (Codec, bool) {
 	defer codecMu.RUnlock()
 	c, ok := codecs[id]
 	return c, ok
-}
-
-// missingLibrary is the body of a built-in codec whose library is not in this
-// build. It returns ErrUnsupportedCodec, which is fatal for the partition, and
-// names the library so the fix is obvious.
-func missingLibrary(name, module string) error {
-	return fmt.Errorf("%w: %s needs %s, which is not in this build (register a Codec, or add the module)", ErrUnsupportedCodec, name, module)
 }
 
 // BuiltinCodec returns the codec kago ships for id (tests restore it after

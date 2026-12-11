@@ -1,4 +1,4 @@
-# Deviations from the design doc (rev 116, version 95)
+# Deviations from the design doc (rev 136, version 96)
 
 Each entry gives the doc section, what the doc says, what the code does, and
 why. Entries marked **doc should change** or **doc decision** need a decision
@@ -15,7 +15,7 @@ Numbers are stable across iterations; gaps are resolved entries.
   at most one response.
 - old 8 (`Event.Broker`): in the doc.
 - rev-81 draft R4 (fatal "batch exceeds limit"): replaced by streaming
-  decompression (entries 27, 34).
+  decompression (entry 34; the `Codec` shape is in the doc since version 96).
 - draft S2 (`Health.Lag`, `TotalLag`, `BufferedBytes`): removed from `Health`;
   lag and buffered bytes are metrics.
 
@@ -23,6 +23,12 @@ Numbers are stable across iterations; gaps are resolved entries.
 - 28, first half (`kago.record.age`): dropped. Handler time is the only
   per-record instrument, and the doc no longer mentions zero timestamps in
   metrics. The rest of entry 28 stands.
+
+**Resolved by version 96 (doc rev 136):**
+- 18 (Snappy, LZ4 and Zstd not decoded): all four codecs are built in,
+  through `klauspost/compress` and `pierrec/lz4`.
+- 27 (`Codec` shape): the doc now gives the interface, the concurrency rule
+  and the `Close` rule, and the code follows it.
 
 ## 3. Fetch `max_bytes` is the budget reservation, not `FetchMaxBytes` (doc should change)
 
@@ -82,9 +88,10 @@ Numbers are stable across iterations; gaps are resolved entries.
     by the doc's error table) and `ErrUnsupportedCodec`.
   - `HandlerError` (wraps a handler failure with partition and offset) and
     `DecodeError` (wraps a `Decoder` failure).
-  - `Codec`, `RegisterCodec(id int8, c Codec)` and the codec IDs `CodecGzip`,
-    `CodecSnappy`, `CodecLZ4`, `CodecZstd`: the public side of "a Codec
-    registry can replace any of them" (shape: entry 27).
+  - The codec ID constants `CodecGzip`, `CodecSnappy`, `CodecLZ4`,
+    `CodecZstd`: the doc names them in `RegisterCodec`'s comment but does not
+    declare them. (`Codec` and `RegisterCodec` are in the doc since
+    version 96.)
   - `Range()` is in the doc; `WithPartitionAttr` is new (entry 29).
 - **Why:** each is needed to use the listed API (types it references, errors
   it returns, `errors.Is` targets) or to deliver a doc promise.
@@ -129,18 +136,23 @@ Numbers are stable across iterations; gaps are resolved entries.
   `NOT_COORDINATOR`) always emits it.
 - **Why:** nothing was unavailable from the application's point of view.
 
-## 14. Golden fixtures are hand-built, not captured
+## 14. Golden request fixtures are hand-built; golden batches are captured
 
 - **Section:** Testing, codec ("golden-byte tests for every request; ...
-  golden Snappy (xerial), LZ4 and Zstd batches").
-- **Code does:** builds the expected bytes field by field from the protocol
+  golden gzip, Snappy (xerial), LZ4 and Zstd batches from the Java and
+  librdkafka producers").
+- **Code does:** request fixtures are built field by field from the protocol
   guide's layouts in an encoder-independent helper (`internal/wire/wire_test.go`).
-- **Why:** no broker or Wireshark capture is available in this environment.
-  Captured fixtures should be added when the real-broker tests run. Golden
-  Snappy, LZ4 and Zstd batches wait for their libraries (entry 18).
-- **Iteration 2:** the two SASL requests are covered the same way, and the
-  SCRAM implementation is checked byte for byte against the RFC 5802
-  (SHA-1) and RFC 7677 (SHA-256) example exchanges, client and server side.
+  The golden batches are real: `internal/wire/testdata/golden/` holds the raw
+  record sets that the Java console producer (kafka-clients 4.4) and
+  librdkafka 2.16 wrote in each codec, fetched from Kafka 4.0
+  (`TestGoldenProducerBatches`; re-capture with the integration test
+  `TestCaptureGolden`, which needs `KAGO_CAPTURE_GOLDEN=1` and the bench image).
+- **Why:** request bytes would need a packet capture of another client; the
+  hand-built layouts are independent of kago's encoder, which is what the
+  test needs. The SASL requests are covered the same way, and the SCRAM
+  implementation is checked byte for byte against the RFC 5802 (SHA-1) and
+  RFC 7677 (SHA-256) example exchanges, client and server side.
 
 ## 15. The fuzz target checks for panics; the allocation bound is a unit test
 
@@ -155,6 +167,12 @@ Numbers are stable across iterations; gaps are resolved entries.
   bytes under tiny limits, and that a valid batch read in pieces under any
   `MaxBatchBytes` yields exactly the records of one full read; the
   decompression-bomb memory bound is `TestStreamBombStaysWithinMemory`.
+- **Version 96:** `FuzzCodecs` feeds arbitrary bytes, seeded with the golden
+  batches, to each codec reader and the record decoder. A codec reader cannot
+  meet "no allocation larger than the input" literally: a valid stream needs
+  its decode window (Zstd up to the 32 MiB cap, LZ4 up to 4 MiB blocks) or, for
+  a raw Snappy block, its declared length. Those are bounded instead: Zstd by
+  the window cap (`TestZstdWindowOverCapIsCorrupt`), Snappy by entry 37.
 
 ## 16. Backoff jitter has a floor
 
@@ -201,24 +219,6 @@ Numbers are stable across iterations; gaps are resolved entries.
   2–3 times while `__consumer_offsets` is created. Each time kago logs "group
   coordinator lost" and flips Health for a moment (the open startup-noise
   question).
-
-## 18. Snappy, LZ4 and Zstd are not decoded yet (expected gap)
-
-- **Section:** Summary goals; RecordBatch v2 decoding; Key trade-offs,
-  Compression; Milestones ("once packages can be installed").
-- **Doc says:** all four codecs are built in; Snappy (xerial framing) and LZ4
-  via `klauspost/compress` and `pierrec/lz4`, Zstd via `klauspost/compress`.
-- **Code does:** gzip is built in and streamed (`internal/wire/codec_gzip.go`).
-  Snappy, LZ4 and Zstd each have their own file (`codec_snappy.go`,
-  `codec_lz4.go`, `codec_zstd.go`) registered as built-ins, whose `NewReader`
-  returns `ErrUnsupportedCodec` naming the missing module. `Run` stops with an
-  error that `errors.Is(err, kago.ErrUnsupportedCodec)`. `RegisterCodec`
-  replaces any built-in (tested with a Snappy-ID batch and a test codec).
-- **Why:** this environment has no network, so the modules cannot be
-  downloaded, and hand-writing the decompressors was ruled out. Adding them is
-  confined to those three files plus `go.mod`; each library offers a streaming
-  reader, which is what `Codec.NewReader` needs.
-- **Not a doc change:** the doc already lists this as pending.
 
 ## 19. TLS failures are retriable, not fatal (doc should change)
 
@@ -318,23 +318,9 @@ Numbers are stable across iterations; gaps are resolved entries.
   types shared with the public package), `internal/backoff` and
   `internal/kfake` (tests only). None starts goroutines of its own except
   `kfake`.
-
-## 27. `Codec` is a streaming interface (doc decision)
-
-- **Section:** RecordBatch decoding (streamed decompression); Public API.
-- **Doc says:** decompression is streamed record by record; "a Codec registry
-  can replace any of them". It does not give the `Codec` shape.
-- **Code does:** `type Codec interface { NewReader(src []byte) (io.Reader,
-  error) }`. The decoder reads the stream through a 32 KiB `bufio.Reader`,
-  peeks each record's first 21 bytes for its offset, discards records below
-  the fetch position without keeping them, copies kept records into shared
-  64 KiB arena chunks, and stops at a record boundary at `MaxBatchBytes`
-  (`wire.DecodeRecords`, `Limits`). The rev-81 `Decompress`/`LimitedCodec`
-  pair and the fatal `ErrBatchTooLarge` path are gone.
-- **Version 95:** the doc now requires `NewReader` to be safe for
-  concurrent use (partitions decode in parallel) and recommends klauspost gzip
-  through `RegisterCodec`. The rev 96 codec module builds on this interface.
-- **Decision needed:** confirm this shape for the public `Codec`.
+- **Version 96:** `internal/codectest` (tests and the fake cluster only)
+  compresses record sets the way producers do, in every codec and both
+  Snappy framings. kago itself never compresses.
 
 ## 28. Which operations `messaging.client.operation.duration` covers (doc should say)
 
@@ -442,8 +428,30 @@ Numbers are stable across iterations; gaps are resolved entries.
 - **Code does:** `kago-tail [flags] topic`, following `Config.Topic`; it
   logs to a discard logger unless `-v`.
 
+## 37. Raw Snappy blocks are accepted, and decoded a block at a time
+
+- **Section:** Protocol layer, RecordBatch decoding, item 6 ("Snappy in
+  Kafka's xerial framing"); item 7 (streamed, never inflated whole).
+- **Code does:** a records section that starts with the xerial magic is read
+  block by block (each block at most what the producer framed, 32 KiB from
+  the Java producer). Any other Snappy section is taken as one raw Snappy
+  block, which is what librdkafka writes (its golden batch has no xerial
+  header). Each block is decoded whole into a pooled buffer, then streamed to
+  the record decoder; a block whose declared length is more than 22 times its
+  size plus 32 bytes (more than Snappy can encode) is a corrupt batch before
+  anything is allocated (`TestSnappyDeclaredLengthOverRatioIsCorrupt`).
+- **Why:** Snappy's block format has no streaming decoder: a block is the
+  smallest unit. Without raw blocks, every librdkafka (confluent-kafka-go,
+  kcat, rdkafka-based) Snappy producer would fail.
+- **Not counted:** the block buffer is scratch, like a Zstd or LZ4 window,
+  and is not counted against `MaxBufferedBytes`; the records decoded from it
+  are. It is at most one batch's records section (librdkafka's `batch.size`,
+  1 MB by default), and never more than 22 times the fetched bytes. Buffers
+  over 1 MiB are not pooled.
+- **Doc should say:** both framings, and that a raw block decodes whole.
+
 ## Progress note
 
-Version 95: all eight "This version" items of doc rev 116 are implemented.
-LZ4, Snappy and Zstd remain the one expected gap (entry 18); they are planned
-for rev 96 as the `kago/codec` companion module.
+Version 96: all five "This version" items of doc rev 136 are implemented.
+gzip, Snappy (xerial and raw), LZ4 and Zstd are built in, and the golden
+batches come from real producers.
