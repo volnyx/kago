@@ -19,7 +19,11 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"runtime/metrics"
+	"runtime/pprof"
+	"runtime/trace"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -36,6 +40,9 @@ type stripe struct {
 }
 
 func (c *counters) add(partition int32, size int) {
+	if handlerCost != nil {
+		handlerCost()
+	}
 	s := &c.parts[int(partition)&255]
 	s.n.Add(1)
 	s.b.Add(int64(size))
@@ -61,22 +68,41 @@ type runFunc func(ctx context.Context, o opts, c *counters) error
 
 var clients = map[string]runFunc{}
 
+// handlerCost, when set, runs inside every record's handler before it is
+// counted: -handler-sleep models a handler that waits on I/O, -handler-spin
+// one that burns CPU. Each client calls it wherever its usual consumption
+// pattern runs the handler: kago from one worker per partition, Sarama from
+// one goroutine per claimed partition, and franz-go, kafka-go and
+// confluent-kafka-go from their single poll loop.
+var handlerCost func()
+
+func spin(d time.Duration) {
+	for end := time.Now().Add(d); time.Now().Before(end); {
+	}
+}
+
 // Result is one run, printed as a single "RESULT {...}" line.
 type Result struct {
 	Client     string  `json:"client"`
 	Topic      string  `json:"topic"`
 	Records    int64   `json:"records"`
 	Bytes      int64   `json:"bytes"`
-	TotalSec   float64 `json:"total_s"`    // process start to last record (includes group join)
-	SteadySec  float64 `json:"steady_s"`   // first record to last record
-	RecPerSec  float64 `json:"rec_per_s"`  // steady-state
-	MBPerSec   float64 `json:"mb_per_s"`   // steady-state, MiB of record values
-	UserCPU    float64 `json:"user_cpu_s"` // process, until the last record
-	SysCPU     float64 `json:"sys_cpu_s"`  // process, until the last record
-	MaxRSSMB   float64 `json:"max_rss_mb"` // peak resident memory
-	GCCycles   uint32  `json:"gc_cycles"`  // Go GC cycles during the run
-	GoVersion  string  `json:"go_version"` // toolchain
-	GOMAXPROCS int     `json:"gomaxprocs"` // CPUs Go used
+	TotalSec   float64 `json:"total_s"`         // process start to last record (includes group join)
+	SteadySec  float64 `json:"steady_s"`        // first record to last record
+	RecPerSec  float64 `json:"rec_per_s"`       // steady-state
+	MBPerSec   float64 `json:"mb_per_s"`        // steady-state, MiB of record values
+	UserCPU    float64 `json:"user_cpu_s"`      // process, until the last record
+	SysCPU     float64 `json:"sys_cpu_s"`       // process, until the last record
+	MaxRSSMB   float64 `json:"max_rss_mb"`      // peak resident memory
+	GCCycles   uint32  `json:"gc_cycles"`       // Go GC cycles during the run
+	GCPauseMs  float64 `json:"gc_pause_ms"`     // total stop-the-world GC pause during the run
+	AllocBRec  float64 `json:"alloc_b_per_rec"` // heap bytes allocated per record
+	MallocRec  float64 `json:"mallocs_per_rec"` // heap objects allocated per record
+	PeakHeapMB float64 `json:"peak_heap_mb"`    // largest live+unswept heap seen (sampled every 50 ms)
+	PeakGorout int     `json:"peak_goroutines"` // most goroutines seen (sampled every 50 ms)
+	NetRxMB    float64 `json:"net_rx_mb"`       // bytes received on the container's interfaces, MiB
+	GoVersion  string  `json:"go_version"`      // toolchain
+	GOMAXPROCS int     `json:"gomaxprocs"`      // CPUs Go used
 }
 
 func main() {
@@ -94,7 +120,44 @@ func main() {
 	group := flag.String("group", "", "consumer group ID (use a fresh one per run)")
 	records := flag.Int64("records", 0, "stop after this many records")
 	timeout := flag.Duration("timeout", 10*time.Minute, "give up after this long")
+	sleep := flag.Duration("handler-sleep", 0, "sleep this long in every record's handler (I/O-bound handler)")
+	spinFor := flag.Duration("handler-spin", 0, "busy-wait this long in every record's handler (CPU-bound handler)")
+	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the run to this file")
+	traceFile := flag.String("trace", "", "write a Go execution trace of the run to this file")
 	flag.Parse()
+	switch {
+	case *sleep > 0:
+		d := *sleep
+		handlerCost = func() { time.Sleep(d) }
+	case *spinFor > 0:
+		d := *spinFor
+		handlerCost = func() { spin(d) }
+	}
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cpuprofile:", err)
+			os.Exit(2)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fmt.Fprintln(os.Stderr, "cpuprofile:", err)
+			os.Exit(2)
+		}
+		stopProfile = func() { pprof.StopCPUProfile(); f.Close() }
+	}
+	if *traceFile != "" {
+		f, err := os.Create(*traceFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "trace:", err)
+			os.Exit(2)
+		}
+		if err := trace.Start(f); err != nil {
+			fmt.Fprintln(os.Stderr, "trace:", err)
+			os.Exit(2)
+		}
+		prev := stopProfile
+		stopProfile = func() { trace.Stop(); f.Close(); prev() }
+	}
 
 	run, ok := clients[*client]
 	if !ok || *topic == "" || *group == "" || *records <= 0 {
@@ -107,7 +170,11 @@ func main() {
 	var c counters
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	gcBefore := ms.NumGC
+	gcBefore, pauseBefore, allocBefore, mallocBefore := ms.NumGC, ms.PauseTotalNs, ms.TotalAlloc, ms.Mallocs
+	rxBefore := netRx()
+	heapSample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	var peakHeap uint64
+	peakG, ticks := 0, 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -123,6 +190,11 @@ func main() {
 	for {
 		select {
 		case <-tick.C:
+			if ticks++; ticks%25 == 1 { // every 50 ms, without stopping the world
+				metrics.Read(heapSample)
+				peakHeap = max(peakHeap, heapSample[0].Value.Uint64())
+				peakG = max(peakG, runtime.NumGoroutine())
+			}
 			n, b := c.total()
 			if n > 0 && first.IsZero() {
 				first = time.Now()
@@ -141,9 +213,16 @@ func main() {
 					SysCPU:   float64(ru.Stime.Sec) + float64(ru.Stime.Usec)/1e6,
 					MaxRSSMB: float64(ru.Maxrss) / 1024, // Linux reports KiB
 					GCCycles: ms.NumGC - gcBefore, GoVersion: runtime.Version(), GOMAXPROCS: runtime.GOMAXPROCS(0),
+					GCPauseMs:  float64(ms.PauseTotalNs-pauseBefore) / 1e6,
+					AllocBRec:  float64(ms.TotalAlloc-allocBefore) / float64(n),
+					MallocRec:  float64(ms.Mallocs-mallocBefore) / float64(n),
+					PeakHeapMB: float64(max(peakHeap, ms.HeapAlloc)) / (1 << 20),
+					PeakGorout: max(peakG, runtime.NumGoroutine()),
+					NetRxMB:    float64(netRx()-rxBefore) / (1 << 20),
 				}
 				out, _ := json.Marshal(r)
 				fmt.Println("RESULT " + string(out))
+				stopProfile()
 				// Exit without a graceful close: shutdown time is not what we measure.
 				os.Exit(0)
 			}
@@ -159,6 +238,9 @@ func main() {
 	}
 }
 
+// stopProfile flushes the CPU profile, if any, before the process exits.
+var stopProfile = func() {}
+
 func clientNames() []string {
 	names := make([]string, 0, len(clients)+1)
 	for n := range clients {
@@ -166,4 +248,28 @@ func clientNames() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// netRx returns the bytes received on every interface but loopback, from
+// /proc/net/dev (0 where that is unavailable). In a container that is the
+// client's network traffic: fetch responses plus group protocol.
+func netRx() uint64 {
+	b, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return 0
+	}
+	var total uint64
+	for _, line := range strings.Split(string(b), "\n") {
+		name, rest, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) == "lo" {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) == 0 {
+			continue
+		}
+		v, _ := strconv.ParseUint(f[0], 10, 64)
+		total += v
+	}
+	return total
 }

@@ -1,3 +1,3 @@
 module github.com/volnyx/kago
 
-go 1.24.7
+go 1.26

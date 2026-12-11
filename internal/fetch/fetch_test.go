@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -396,4 +399,203 @@ func TestStopReturnsPartitions(t *testing.T) {
 	if f.Assign(nil) {
 		t.Fatal("assign after stop must report false")
 	}
+}
+
+// A worker may pop a batch and release its bytes while process is still
+// pushing the rest of the response. Compressed batches decode to far more than
+// the reservation, so process must count the excess before it pushes, or the
+// early releases clamp at zero and the later Force leaks bytes until Acquire
+// blocks for good (found with gzip and 48 partitions on a real broker).
+func TestEagerWorkerReleaseDoesNotLeakBudget(t *testing.T) {
+	const parts, batches, perBatch = 8, 100, 20
+	e := newEnv(t, map[string]int32{"t": parts}, 1)
+	e.bg = NewBudget(1 << 20)
+	v := make([]byte, 4<<10) // zeros: gzip shrinks each batch to a few hundred bytes
+	for p := int32(0); p < parts; p++ {
+		for b := 0; b < batches; b++ {
+			recs := make([]kfake.Rec, perBatch)
+			for i := range recs {
+				recs[i] = kfake.Rec{Value: v}
+			}
+			e.f.ProduceBatch("t", p, kfake.BatchOpts{Gzip: true}, recs...)
+		}
+	}
+	o := e.opts()
+	o.PartitionMaxBytes = 32 << 10
+	o.PerPartitionCap = 1 << 30
+	o.MaxBatchBytes = 64 << 10 // several fetches per partition
+	var got atomic.Int64
+	var ps []Partition
+	for p := int32(0); p < parts; p++ {
+		q := NewQueue()
+		q.SetNotify(func() { // an instant worker: drain and release inside Push
+			for {
+				bt, ok := q.Pop()
+				if !ok {
+					return
+				}
+				e.bg.Release(bt.Bytes)
+				got.Add(int64(len(bt.Records)))
+			}
+		})
+		ps = append(ps, part("t", p, q))
+	}
+	e.start(t, 0, o).Assign(ps)
+	want := int64(parts * batches * perBatch)
+	deadline := time.Now().Add(10 * time.Second)
+	for got.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := got.Load(); n < want {
+		t.Fatalf("fetching stalled at %d of %d records; budget used %d of %d with nothing queued", n, want, e.bg.Used(), e.bg.Cap())
+	}
+	// Caught up and idle, the fetcher holds at most one reservation.
+	idle := int64(parts) * int64(o.PartitionMaxBytes)
+	eventually(t, 2*time.Second, func() bool { return e.bg.Used() <= idle })
+}
+
+func TestBudgetTryAcquire(t *testing.T) {
+	b := NewBudget(100)
+	if got := b.TryAcquire(30); got != 30 || b.Used() != 30 {
+		t.Fatalf("got %d, used %d", got, b.Used())
+	}
+	if got := b.TryAcquire(200); got != 70 || b.Used() != 100 {
+		t.Fatalf("partial: got %d, used %d", got, b.Used())
+	}
+	if got := b.TryAcquire(1); got != 0 {
+		t.Fatalf("full budget gave %d", got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Acquire(ctx, 50) // a waiter
+	eventually(t, time.Second, func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters.Len() == 1 })
+	b.Release(60)
+	// the waiter took 50 of the 60 freed; TryAcquire may take the rest
+	if got := b.TryAcquire(100); got != 10 {
+		t.Fatalf("after waiter: got %d, used %d", got, b.Used())
+	}
+}
+
+// Compressed batches decode to many times their wire size, so the budget must
+// bound decoded bytes: the reservation is topped up only from free budget and
+// decoding stops at a record boundary when it runs out.
+func TestCompressedBufferedMemoryWithinBudget(t *testing.T) {
+	const parts = 4
+	e := newEnv(t, map[string]int32{"t": parts}, 1)
+	e.bg = NewBudget(512 << 10)
+	v := make([]byte, 2<<10) // zeros: about 1000:1 in gzip
+	for p := int32(0); p < parts; p++ {
+		for b := 0; b < 200; b++ {
+			recs := make([]kfake.Rec, 10)
+			for i := range recs {
+				recs[i] = kfake.Rec{Value: v}
+			}
+			e.f.ProduceBatch("t", p, kfake.BatchOpts{Gzip: true}, recs...)
+		}
+	}
+	o := e.opts()
+	o.PartitionMaxBytes = 64 << 10
+	o.PerPartitionCap = 1 << 30 // only the global budget limits
+	qs := make([]*Queue, parts)
+	var ps []Partition
+	for p := range qs {
+		qs[p] = NewQueue()
+		ps = append(ps, part("t", int32(p), qs[p]))
+	}
+	e.start(t, 0, o).Assign(ps)
+	time.Sleep(500 * time.Millisecond)
+	var queued int64
+	for _, q := range qs {
+		queued += q.Bytes()
+	}
+	// slack: one record per partition beyond the cap
+	if limit := e.bg.Cap() + parts*int64(len(v)+64); queued > limit || e.bg.Used() > limit {
+		t.Fatalf("queued %d, used %d, budget %d", queued, e.bg.Used(), e.bg.Cap())
+	}
+	if queued == 0 {
+		t.Fatal("nothing fetched")
+	}
+	var n int
+	for _, q := range qs {
+		n += len(drainRecords(q, e.bg))
+	}
+	eventually(t, 2*time.Second, func() bool { // releasing lets fetching continue
+		var m int64
+		for _, q := range qs {
+			m += q.Bytes()
+		}
+		return m > 0
+	})
+}
+
+// Partitions of one response decode in parallel: each partition's records
+// still arrive complete and in offset order, the decoded bytes stay within the
+// budget (plus one record per partition), and nothing leaks.
+func TestParallelDecodeKeepsOrderAndBudget(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("parallel decode needs GOMAXPROCS >= 2")
+	}
+	const parts, batches, perBatch = 16, 40, 25
+	e := newEnv(t, map[string]int32{"t": parts}, 1)
+	e.bg = NewBudget(256 << 10)
+	v := make([]byte, 1<<10)
+	for p := int32(0); p < parts; p++ {
+		for b := 0; b < batches; b++ {
+			recs := make([]kfake.Rec, perBatch)
+			for i := range recs {
+				recs[i] = kfake.Rec{Value: v}
+			}
+			e.f.ProduceBatch("t", p, kfake.BatchOpts{Gzip: b%2 == 0}, recs...) // gzip and plain mixed
+		}
+	}
+	o := e.opts()
+	o.PartitionMaxBytes = 64 << 10
+	o.PerPartitionCap = 1 << 30 // only the global budget limits
+	var got, peak atomic.Int64
+	var bad atomic.Value
+	var ps []Partition
+	for p := int32(0); p < parts; p++ {
+		q := NewQueue()
+		var next int64 // only this queue's notify touches it, one batch at a time
+		var mu sync.Mutex
+		q.SetNotify(func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if u := e.bg.Used(); u > peak.Load() {
+				peak.Store(u)
+			}
+			for {
+				bt, ok := q.Pop()
+				if !ok {
+					return
+				}
+				for _, r := range bt.Records {
+					if r.Offset != next {
+						bad.Store(fmt.Sprintf("partition %d: offset %d, want %d", r.Partition, r.Offset, next))
+					}
+					next = r.Offset + 1
+				}
+				got.Add(int64(len(bt.Records)))
+				e.bg.Release(bt.Bytes)
+			}
+		})
+		ps = append(ps, part("t", p, q))
+	}
+	e.start(t, 0, o).Assign(ps)
+	want := int64(parts * batches * perBatch)
+	deadline := time.Now().Add(10 * time.Second)
+	for got.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if msg := bad.Load(); msg != nil {
+		t.Fatal(msg)
+	}
+	if n := got.Load(); n != want {
+		t.Fatalf("delivered %d of %d records", n, want)
+	}
+	if limit := e.bg.Cap() + parts*int64(len(v)+64); peak.Load() > limit {
+		t.Fatalf("budget peaked at %d, limit %d", peak.Load(), limit)
+	}
+	idle := int64(parts) * int64(o.PartitionMaxBytes)
+	eventually(t, 2*time.Second, func() bool { return e.bg.Used() <= idle })
 }

@@ -119,7 +119,7 @@ func TestMetricsInstruments(t *testing.T) {
 	if n := tm.counter("messaging.client.consumed.messages"); n != 40 {
 		t.Fatalf("consumed counter %d, want 40", n)
 	}
-	for _, h := range []string{"messaging.process.duration", "messaging.client.operation.duration", "kago.commit.duration", "kago.record.age"} {
+	for _, h := range []string{"messaging.process.duration", "messaging.client.operation.duration", "kago.commit.duration"} {
 		if tm.samples(h) == 0 {
 			t.Errorf("%s recorded nothing", h)
 		}
@@ -140,7 +140,7 @@ func TestMetricsInstruments(t *testing.T) {
 	}
 	want := map[string]string{"messaging.client.consumed.messages": "{message}", "messaging.process.duration": "s",
 		"messaging.client.operation.duration": "s", "kago.consumer.lag": "{message}", "kago.buffer.bytes": "By",
-		"kago.rebalances": "{rebalance}", "kago.broker.connected": "1", "kago.commit.duration": "s", "kago.record.age": "s"}
+		"kago.rebalances": "{rebalance}", "kago.broker.connected": "1", "kago.commit.duration": "s"}
 	for name, unit := range want {
 		if tm.units[name] != unit {
 			t.Errorf("%s: unit %q, want %q", name, tm.units[name], unit)
@@ -184,9 +184,6 @@ func TestZeroTimestampsSkippedAndTimestampType(t *testing.T) {
 	}
 	if seen[0].TimestampType != CreateTime || seen[2].TimestampType != LogAppendTime {
 		t.Fatalf("timestamp types %v %v", seen[0].TimestampType, seen[2].TimestampType)
-	}
-	if n := tm.samples("kago.record.age"); n != 1 {
-		t.Fatalf("record age recorded %d times, want 1 (zero timestamps skipped)", n)
 	}
 }
 
@@ -234,10 +231,8 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 func TestNoopMetricsZeroAlloc(t *testing.T) {
 	in := obs.New(nil, "orders", "billing")
 	a := in.PartitionAttrs(kt.TopicPartition{Topic: "orders", Partition: 3})
-	r := kt.Record{Timestamp: time.Now()}
-	now := time.Now()
 	allocs := testing.AllocsPerRun(1000, func() {
-		in.Handed(&r, a, now)
+		in.Handed(100, a)
 		in.Process.Record(0.001, a)
 		in.Operation.Record(0.01, in.FetchAttrs())
 		in.Lag.Set(5, a)
@@ -250,11 +245,9 @@ func TestNoopMetricsZeroAlloc(t *testing.T) {
 func BenchmarkNoopMetrics(b *testing.B) {
 	in := obs.New(nil, "orders", "billing")
 	a := in.PartitionAttrs(kt.TopicPartition{Topic: "orders", Partition: 3})
-	r := kt.Record{Timestamp: time.Now()}
-	now := time.Now()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		in.Handed(&r, a, now)
+		in.Handed(1, a)
 		in.Process.Record(0.001, a)
 	}
 }

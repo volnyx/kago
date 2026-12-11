@@ -4,7 +4,7 @@ kago is a native Go Kafka consumer-group client: topic-centric (one consumer rea
 
 ## Design doc and how work is versioned
 
-- The design doc is the source of truth. It is a Claude Doc at https://claude.ai/artifact/UhVW59o5aeZ6TognYZ4QZ6. `docs/design.md` is a read-only snapshot of rev 94; its diagrams are placeholders. The code currently matches rev 94.
+- The design doc is the source of truth. It is a Claude Doc at https://claude.ai/artifact/UhVW59o5aeZ6TognYZ4QZ6. `docs/design.md` is a read-only snapshot of rev 116 (version 95); its diagrams are placeholders. The code currently matches rev 116.
 - Every version goes through the same cycle:
   1. Nia confirms a doc version.
   2. The code is built from that doc only.
@@ -22,41 +22,48 @@ kago is a native Go Kafka consumer-group client: topic-centric (one consumer rea
   Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
   ```
 
-## State on 2026-12-10
+## State on 2026-12-11
 
-- **Last commit:** `c934613`, rev 94 plus the overnight review: topic-centric API, cooperative-sticky by default, streaming decompression.
-- **Uncommitted test and tooling fixes** from the first real-broker run:
-  - `integration/integration_test.go`:
-    - A test-side data race is fixed.
-    - `TestThreeKillLeader` and `TestThreeBrokerReturns` now crash the broker with `docker kill`. `docker stop` is a controlled shutdown that moves leaders cleanly, so BrokerDown was correctly not reported.
-    - New test `TestThreeStopLeaderGracefully`.
-  - `docker-compose.sasl.yml` and `integration/gen-certs.sh`: the `apache/kafka` image wants its keystore under `/etc/kafka/secrets`, named by `KAFKA_SSL_KEYSTORE_FILENAME` with password files, and `KAFKA_OPTS` set when a SASL listener is advertised.
-  - `docker-compose.2.4.yml`: `platform: linux/amd64`, because the Confluent 5.4 images have no arm64 build.
-  - `scripts/real-tests.sh`: runs the integration matrix without the Makefile, and prints broker logs when a broker fails to start.
-- **Uncommitted, new:**
-  - `bench/`: the benchmark harness, a separate Go module so the core stays dependency-free.
-  - `scripts/real-tests.sh`.
-  - `.gitignore` entries for `/bench/results/` and `/test-results/`.
-  - This file and `docs/design.md`.
-- **First real-broker run** (log in `test-results/`):
-  - The unit suite passed on macOS.
-  - On Kafka 3.9.1, 4.0.0 and 4.4.0 every consumption scenario delivered every record. The failures were the test problems fixed above.
-  - Kafka 2.4 (image platform) and SASL (broker config) never started.
+- **Last commit:** version 95 (doc rev 116), the new baseline. It adds:
+  - budget accounting fixes, with compressed data counted at decoded size within `MaxBufferedBytes`;
+  - a zero-cost per-record path when no metrics are set;
+  - handler time as the only per-record metric, with `kago.record.age` removed;
+  - one worker wake-up per newly ready partition;
+  - stuck handlers cancelled at `RebalanceTimeout` (option D);
+  - parallel decode;
+  - the klauspost gzip recommendation;
+  - Go 1.26 minimum.
+- **Verified before the commit:**
+  - gofmt, vet (with and without `-tags integration`), the race suite, chaos seeds 11–111 and fuzzing;
+  - the real-broker matrix (`test-results/real-20261211-145650.log`);
+  - the full benchmark grid: `bench/results/rev95-final-20261211-132443/REPORT.md`, with 41 labelled `p|cpu|workload` combinations.
+- **Benchmark clients added in this version:** `kago-kp`, metrics on/off for every client, `franz-gpp` (goroutine per partition), `franz-exact` (kago's per-record guards plus exact commit marks), and a `-trace` flag. "Cores" is measured over the steady window.
 
 ## Next tasks
 
-Done 2026-12-10 (uncommitted, awaiting Nia):
-- Full real-broker matrix passes: unit, 2.4, 3.9, 4.0, 4.4, sasl, 39 tests (`test-results/real-20261210-222448.log`). Test-side fixes only; see `DEVIATIONS.md` #17.
-- Benchmark ran: `bench/results/20261210-223552/summary.md`. `bench/run.sh` needed one fix (`set -e` killed it when probing a topic that didn't exist yet).
-- To discuss with Nia: kago's gzip throughput is the lowest of the Go clients (267k rec/s against franz-go's 454k), at about 1.7× franz-go's CPU per record. Measured runs last only about 1 s, so `plain-512` and `small-100` are noisy.
+- **Rev 96, decided (see memory):** a companion module `github.com/volnyx/kago/codec` for gzip (klauspost), Snappy, LZ4 and Zstd, so the core stays dependency-free. Doc first: the "all four codecs built in" text, the trade-off row, and the `ErrUnsupportedCodec` message.
+- **From the rev 95 report, to discuss:**
+  - `gzip-4k` on 2–4 cores: kafka-go is 10–23% ahead of `kago-kp`, which uses about 2.9 of 4 cores. Unverified hypothesis: fetch and decode don't overlap.
+  - `p1` uncompressed is about 2× slower at `cpu2`/`cpu4` than at `cpu1` for every client. Probably the environment; rerun in a different order.
+- **Known flaky:** `TestOffsetStoreSavesOnRevokeAndShutdownWithGenerationFencing` fails about 4 in 60 runs.
 
 ## Open decisions for Nia (do not build these without her)
 
 - **Startup noise.** On a fresh cluster, JoinGroup gets NOT_COORDINATOR 2–3 times while `__consumer_offsets` is created. Each time kago logs WARN "group coordinator lost" and flips Health Healthy→Unavailable for a moment.
   - The proposal is to treat NOT_COORDINATOR / COORDINATOR_NOT_AVAILABLE as a coordinator move: rediscover quietly, and only emit CoordinatorLost or change Health if rediscovery fails or exceeds a grace period. This is what the Java client does.
 - **BrokerDown semantics.** BrokerDown fires only when a connection to a broker leading kago's partitions fails. A controlled shutdown usually produces none. The proposal is to say so in the doc's Events section.
-- **DEVIATIONS awaiting a doc decision:** #27 streaming `Codec`, #28 `kago.record.age`, #29 `WithPartitionAttr`, #31 custom assignors always cooperative. Also #3, #9, #19, #20, #24, #25, #26, #30.
+- **DEVIATIONS awaiting a doc decision:** #27 streaming `Codec`, #29 `WithPartitionAttr`, #31 custom assignors always cooperative. Also #3, #9, #19, #20, #24, #25, #26, #30.
 - **Open questions in the doc:** protocol version negotiation, fetch sessions (KIP-227), KIP-848 timing, batch handler, follower fetching, `read_committed`.
+- **Prefetch thresholds (raised 2026-12-11).** The buffer caps are fixed byte amounts: `MaxBufferedBytes` 64 MiB for the consumer and `MaxBufferedPerPartition` 4 MiB. They don't depend on how fast handlers drain.
+  - With a slow handler (2 ms sleep, 12 partitions), kago keeps about 48 MiB queued, roughly 16 s of work per partition. RSS was 132 MiB against franz-go's 76. Buffered data that is never handled before a stop or a revoke is fetched again.
+  - Nia wants the defaults reviewed. One idea is a cap based on drain rate or time instead of bytes. Not decided.
+- **Per-record cost levers (2026-12-11).** On `p12|cpu2`, kago uses about 50 ns more CPU per record than plain franz-go.
+  - The minimal check (`bench/results/rev95-guarded-*`) gave franz-go kago's per-record wrapping: value copy, `kago.Handler` call, retry loop, panic recovery, call-counter atomics. That alone took franz-go from 0.16 to 0.18 µs per record (small-100) and from 0.32 to 0.37 (plain-512).
+  - Adding franz-go's exact commit marks (`MarkCommitRecords`) made it 0.28 and 0.42, against kago's 0.21 and 0.40, plus 2 allocations per record.
+  - Levers to decide on:
+    - an opt-in batch handler, already an open question in the doc;
+    - one store instead of two adds on the call counter, about 5 ns.
+- **Long handlers:** kago beats franz-go's default serial poll loop by about 2× (10 µs spin). It ties franz-go with a goroutine per partition. Its advantage there is getting that without extra code, plus exact commits and stuck detection.
 - **Known gap:** Snappy, LZ4 and Zstd are not decoded (`ErrUnsupportedCodec`). The planned libraries are `klauspost/compress` and `pierrec/lz4`. Adding them changes the core's dependency stance, which is part of rev 94 item 7.
 
 ## Working rules

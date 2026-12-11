@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -122,11 +123,24 @@ type pstate struct {
 	failed    bool
 	revoked   bool
 
+	// guarded by Pool.mu: the context passed to Handle. It derives from ctx,
+	// so revocation still cancels it; Expire cancels it alone when one call
+	// runs too long, and the worker renews it for the next call.
+	callCtx    context.Context
+	callCancel context.CancelCauseFunc
+
+	// guarded by Pool.mu: the clock of the in-flight call. seq is odd while a
+	// Handle call runs; the liveness checks note when they first saw the
+	// current odd value, so no clock is read per record.
+	seq       atomic.Uint64
+	seenSeq   uint64
+	seenAt    time.Time
+	expired   uint64 // seq of the call Expire last cancelled
+	dedicated bool   // set per turn: workers >= partitions, so no quantum
+
 	// owned by the worker holding the partition
 	cur       []kt.Record
 	curEpochs []int32
-
-	callStart atomic.Int64 // unix nanos of the in-flight Handle call; 0 if none
 }
 
 // Pool runs the handler over partition queues.
@@ -136,7 +150,9 @@ type Pool struct {
 	base context.Context
 
 	mu      sync.Mutex
-	cond    *sync.Cond
+	cond    *sync.Cond // workers wait here for a ready partition
+	idle    *sync.Cond // Revoke and WaitIdle wait here for turn ends
+	waiters int        // goroutines waiting on idle
 	parts   map[kt.TopicPartition]*pstate
 	ready   []*pstate
 	want    int
@@ -153,7 +169,7 @@ type Pool struct {
 func (p *Pool) StopTaking() {
 	p.stopping.Store(true)
 	p.mu.Lock()
-	p.cond.Broadcast()
+	p.wakeAll()
 	p.mu.Unlock()
 }
 
@@ -183,6 +199,7 @@ func NewPool(ctx context.Context, h Handler, opts Options) *Pool {
 	}
 	p := &Pool{h: h, opts: opts, base: ctx, parts: map[kt.TopicPartition]*pstate{}}
 	p.cond = sync.NewCond(&p.mu)
+	p.idle = sync.NewCond(&p.mu)
 	return p
 }
 
@@ -193,6 +210,7 @@ func (p *Pool) Assign(specs []PartitionSpec) {
 	for _, s := range specs {
 		ctx, cancel := context.WithCancel(p.base)
 		ps := &pstate{tp: s.TP, q: s.Queue, gen: s.Gen, ctx: ctx, cancel: cancel, commit: newContiguous(s.Start), attrs: p.opts.Metrics.PartitionAttrs(s.TP)}
+		ps.callCtx, ps.callCancel = context.WithCancelCause(ctx)
 		p.parts[s.TP] = ps
 		s.Queue.SetNotify(func() { p.notify(ps) })
 		if s.Queue.Len() > 0 {
@@ -219,7 +237,7 @@ func (p *Pool) resizeLocked() {
 		p.wg.Add(1)
 		go p.worker()
 	}
-	p.cond.Broadcast() // surplus workers notice and exit
+	p.wakeAll() // surplus workers notice and exit
 }
 
 func (p *Pool) notify(ps *pstate) {
@@ -248,13 +266,17 @@ func (p *Pool) worker() {
 		}
 		if p.closed || p.running > p.want {
 			p.running--
-			p.cond.Broadcast()
+			p.wakeAll()
 			p.mu.Unlock()
 			return
 		}
 		ps := p.ready[0]
 		p.ready[0] = nil
 		p.ready = p.ready[1:]
+		if len(p.ready) > 0 {
+			p.cond.Signal() // more ready partitions: pass the wake-up on
+		}
+		ps.dedicated = p.want >= len(p.parts)
 		ps.running = true
 		p.busy++
 		p.mu.Unlock()
@@ -272,22 +294,57 @@ func (p *Pool) worker() {
 		default:
 			ps.scheduled = false
 		}
-		p.cond.Broadcast()
+		// No worker is woken here: this one takes ready[0] next, and any
+		// other ready partition was signalled when it was scheduled or is
+		// passed on after a pop. Only Revoke and WaitIdle wait for turn ends.
+		if p.waiters > 0 {
+			p.idle.Broadcast()
+		}
 	}
 }
 
-// process runs one turn on a partition: up to Quantum records or QuantumTime.
+// process runs one turn on a partition: up to Quantum records or QuantumTime
+// when workers are shared, or until the queue is empty when every partition
+// has its own worker. Without metrics it reads the clock only for the quantum
+// (every 8 records); with metrics, once per record: a record's end time is
+// the next record's start, read again after a batch change or a save. The
+// handler-time histogram is the only per-record instrument; the consumed
+// counter is updated once per batch.
 func (p *Pool) process(ps *pstate) {
+	timed := p.opts.Metrics.On
+	handed := 0 // records handed since the consumed counter was last updated
+	if timed {
+		defer func() { p.opts.Metrics.Handed(handed, ps.attrs) }()
+	}
+	quantum := p.opts.Quantum
+	if ps.dedicated {
+		quantum = math.MaxInt // no other partition waits for this worker
+	}
 	start := p.opts.Now()
-	for n := 0; n < p.opts.Quantum && (n == 0 || p.opts.Now().Sub(start) < p.opts.QuantumTime); {
+	clock, fresh := start, true
+	for n := 0; n < quantum; {
+		if n > 0 && !ps.dedicated {
+			if timed {
+				if clock.Sub(start) >= p.opts.QuantumTime {
+					return
+				}
+			} else if n&7 == 0 && p.opts.Now().Sub(start) >= p.opts.QuantumTime {
+				return
+			}
+		}
 		if ps.ctx.Err() != nil || p.stopping.Load() {
 			return
 		}
 		if len(ps.cur) == 0 {
+			if handed > 0 { // one counter update per batch, not per record
+				p.opts.Metrics.Handed(handed, ps.attrs)
+				handed = 0
+			}
 			b, ok := ps.q.Pop()
 			if !ok {
 				return
 			}
+			fresh = false
 			if p.opts.Budget != nil {
 				p.opts.Budget.Release(b.Bytes)
 			}
@@ -313,18 +370,28 @@ func (p *Pool) process(ps *pstate) {
 			}
 			continue
 		}
-		rec := ps.cur[0]
+		rec := &ps.cur[0]
+		off := rec.Offset
 		epoch := int32(-1)
 		if len(ps.curEpochs) > 0 {
 			epoch = ps.curEpochs[0]
 		}
 		if p.opts.AtMostOnce {
-			ps.commit.Done(rec.Offset, epoch) // committable on handoff
+			ps.commit.Done(off, epoch) // committable on handoff
 		}
-		now := p.opts.Now()
-		p.opts.Metrics.Handed(&rec, ps.attrs, now)
-		err := p.handle(ps, rec)
-		p.opts.Metrics.Process.Record(p.opts.Now().Sub(now).Seconds(), ps.attrs)
+		var err error
+		if timed {
+			if !fresh {
+				clock = p.opts.Now()
+			}
+			began := clock
+			handed++
+			err = p.handle(ps, rec)
+			clock, fresh = p.opts.Now(), true
+			p.opts.Metrics.Process.Record(clock.Sub(began).Seconds(), ps.attrs)
+		} else {
+			err = p.handle(ps, rec)
+		}
 		if err != nil {
 			if ps.ctx.Err() != nil {
 				return // aborted by revocation or shutdown: not a failure, not committed
@@ -333,7 +400,7 @@ func (p *Pool) process(ps *pstate) {
 			ps.failed = true
 			p.mu.Unlock()
 			if p.opts.OnError != nil {
-				p.opts.OnError(ps.tp, rec.Offset, err)
+				p.opts.OnError(ps.tp, off, err)
 			}
 			return
 		}
@@ -341,7 +408,7 @@ func (p *Pool) process(ps *pstate) {
 			ps.curEpochs = ps.curEpochs[1:]
 		}
 		if !p.opts.AtMostOnce {
-			ps.commit.Done(rec.Offset, epoch)
+			ps.commit.Done(off, epoch)
 		}
 		ps.cur[0] = kt.Record{}
 		ps.cur = ps.cur[1:]
@@ -352,8 +419,23 @@ func (p *Pool) process(ps *pstate) {
 			if !p.saveNow(ps, ps.commit.Next(), ps.commit.Epoch()) {
 				return
 			}
+			fresh = false
 		}
 	}
+}
+
+// wakeAll wakes every waiter: the rare paths (resize, revoke timeout, close,
+// stop).
+func (p *Pool) wakeAll() {
+	p.cond.Broadcast()
+	p.idle.Broadcast()
+}
+
+// waitIdle waits for a turn end (Revoke, WaitIdle). Called with mu held.
+func (p *Pool) waitIdle() {
+	p.waiters++
+	p.idle.Wait()
+	p.waiters--
 }
 
 // saveNow runs the Instant save for one partition on its own worker, retrying
@@ -396,7 +478,7 @@ func (p *Pool) saveNow(ps *pstate, next int64, epoch int32) bool {
 // record is done (handled, or dropped by the hook). Waits end at once when the
 // partition is revoked or the pool closes; the liveness clock covers each
 // Handle call, not the waits between them.
-func (p *Pool) handle(ps *pstate, rec kt.Record) error {
+func (p *Pool) handle(ps *pstate, rec *kt.Record) error {
 	err := p.call(ps, rec)
 	for try := 1; err != nil && !p.opts.AtMostOnce; try++ {
 		if ps.ctx.Err() != nil {
@@ -436,24 +518,46 @@ func (p *Pool) handle(ps *pstate, rec kt.Record) error {
 }
 
 // hook runs OnHandlerError, recovering a panic as an error.
-func (p *Pool) hook(ps *pstate, rec kt.Record, cause error) (err error) {
+func (p *Pool) hook(ps *pstate, rec *kt.Record, cause error) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			err = &PanicError{Value: v, Stack: debug.Stack()}
 		}
 	}()
-	return p.opts.OnHandlerError(ps.ctx, rec, cause)
+	return p.opts.OnHandlerError(ps.ctx, *rec, cause)
 }
 
-func (p *Pool) call(ps *pstate, rec kt.Record) (err error) {
-	ps.callStart.Store(p.opts.Now().UnixNano())
-	defer ps.callStart.Store(0)
+// call runs one Handle try. A try that Expire cancelled for running past the
+// limit fails with an error that wraps context.DeadlineExceeded, whatever the
+// handler returned (nil included is kept: the work finished).
+func (p *Pool) call(ps *pstate, rec *kt.Record) (err error) {
+	ctx := ps.callCtx
+	if ctx.Err() != nil && ps.ctx.Err() == nil {
+		ctx = p.renewCallCtx(ps) // the previous call was expired
+	}
+	ps.seq.Add(1) // odd: a call is in flight
+	defer ps.seq.Add(1)
 	defer func() {
 		if v := recover(); v != nil {
 			err = &PanicError{Value: v, Stack: debug.Stack()}
 		}
+		if err != nil && ps.ctx.Err() == nil {
+			if cause := context.Cause(ctx); errors.Is(cause, errCallExpired) {
+				err = fmt.Errorf("%w: %w", cause, err)
+			}
+		}
 	}()
-	return p.h(ps.ctx, rec)
+	return p.h(ctx, *rec)
+}
+
+// errCallExpired is the cause of a call context that Expire cancelled.
+var errCallExpired = fmt.Errorf("kago: Handle ran past its limit: %w", context.DeadlineExceeded)
+
+func (p *Pool) renewCallCtx(ps *pstate) context.Context {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ps.callCtx, ps.callCancel = context.WithCancelCause(ps.ctx)
+	return ps.callCtx
 }
 
 // Revoke cancels the partitions' handler contexts, waits (until ctx is done)
@@ -474,7 +578,7 @@ func (p *Pool) RevokeWithEpochs(ctx context.Context, tps []kt.TopicPartition) (m
 		select {
 		case <-ctx.Done():
 			p.mu.Lock()
-			p.cond.Broadcast()
+			p.wakeAll()
 			p.mu.Unlock()
 		case <-stop:
 		}
@@ -515,7 +619,7 @@ func (p *Pool) RevokeWithEpochs(ctx context.Context, tps []kt.TopicPartition) (m
 			err = ErrRevokeTimeout
 			break
 		}
-		p.cond.Wait()
+		p.waitIdle()
 	}
 	points := map[kt.TopicPartition]int64{}
 	epochs := map[kt.TopicPartition]int32{}
@@ -568,18 +672,54 @@ func (p *Pool) CommitEpochs() map[kt.TopicPartition]int32 {
 	return out
 }
 
-// Stuck returns partitions whose in-flight Handle call has run longer than limit.
+// Stuck returns partitions whose in-flight Handle call has run for at least
+// limit. Calls are timed by the liveness checks, not per record: a call's
+// clock starts when a check first sees it, so the answer is late by at most
+// one check interval.
 func (p *Pool) Stuck(limit time.Duration) []kt.TopicPartition {
-	now := p.opts.Now().UnixNano()
+	now := p.opts.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var out []kt.TopicPartition
 	for tp, ps := range p.parts {
-		if s := ps.callStart.Load(); s != 0 && time.Duration(now-s) > limit {
+		if _, ok := p.observeLocked(ps, now); ok && now.Sub(ps.seenAt) >= limit {
 			out = append(out, tp)
 		}
 	}
 	return out
+}
+
+// Expire cancels the context of every in-flight Handle call that has run for
+// at least limit, once per call, and returns those partitions. The call then
+// fails like any other try (see call); the partition stays assigned.
+func (p *Pool) Expire(limit time.Duration) []kt.TopicPartition {
+	now := p.opts.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []kt.TopicPartition
+	for tp, ps := range p.parts {
+		s, ok := p.observeLocked(ps, now)
+		if !ok || ps.expired == s || now.Sub(ps.seenAt) < limit {
+			continue
+		}
+		ps.expired = s
+		ps.callCancel(errCallExpired)
+		out = append(out, tp)
+	}
+	return out
+}
+
+// observeLocked returns the partition's in-flight call (its odd seq) and
+// starts that call's clock the first time a check sees it.
+func (p *Pool) observeLocked(ps *pstate, now time.Time) (uint64, bool) {
+	s := ps.seq.Load()
+	if s&1 == 0 {
+		return 0, false
+	}
+	if s != ps.seenSeq {
+		ps.seenSeq, ps.seenAt = s, now
+	}
+	return s, true
 }
 
 // WaitIdle blocks until no worker is inside a handler turn, or ctx is done.
@@ -590,7 +730,7 @@ func (p *Pool) WaitIdle(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			p.mu.Lock()
-			p.cond.Broadcast()
+			p.wakeAll()
 			p.mu.Unlock()
 		case <-stop:
 		}
@@ -601,7 +741,7 @@ func (p *Pool) WaitIdle(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		p.cond.Wait()
+		p.waitIdle()
 	}
 	return nil
 }
@@ -613,7 +753,7 @@ func (p *Pool) Close(ctx context.Context) error {
 	for _, ps := range p.parts {
 		ps.cancel()
 	}
-	p.cond.Broadcast()
+	p.wakeAll()
 	p.mu.Unlock()
 	done := make(chan struct{})
 	go func() { p.wg.Wait(); close(done) }()

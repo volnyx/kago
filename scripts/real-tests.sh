@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # kago against real brokers in Docker: the same steps as `make integration-matrix`,
-# plus the unit suite on this machine. Needs Docker and Go 1.24+.
+# plus the unit suite on this machine. Needs Docker and Go 1.26+.
 #
 #   scripts/real-tests.sh              # everything (about 15-25 minutes)
 #   scripts/real-tests.sh 4.0 sasl     # just some steps
@@ -10,7 +10,7 @@ set -uo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-command -v go >/dev/null || { echo "Go 1.24+ is needed (brew install go)"; exit 1; }
+command -v go >/dev/null || { echo "Go 1.26+ is needed (brew install go)"; exit 1; }
 command -v docker >/dev/null || { echo "Docker is needed"; exit 1; }
 
 mkdir -p test-results

@@ -1,5 +1,5 @@
 <!--
-Snapshot of the kago design doc (rev 94) exported from claude.ai on 2026-12-10.
+Snapshot of the kago design doc (rev 116, version 95) exported from claude.ai on 2026-12-11.
 The live doc is the source of truth: https://claude.ai/artifact/UhVW59o5aeZ6TognYZ4QZ6
 Two diagrams (architecture layers, group state machine) are placeholders here.
 Do not edit this copy to change the design; see CLAUDE.md.
@@ -32,6 +32,7 @@ kago is a topic-centric Kafka consumer-group client for Go: one consumer reads o
 - **Injectable observability:** a metrics interface any client plugs into (no-op when unset), and `log/slog` logging, `slog.Default()` unless configured.
 - **Pluggable offset storage:** the broker by default, any store through an `OffsetStore` interface.
 - **Standard library only,** except two widely used compression libraries; tested against an in-process fake cluster with chaos testing, and against real brokers.
+- **The oldest Go release Go still supports** (now 1.26), raised when Go drops one, each February and August. Builds and benchmarks use the newest release.
 
 **Non-goals** (each is a deliberate cut, listed so the extension path is explicit)
 
@@ -52,7 +53,7 @@ kago is one public type over five internal packages. Each layer calls only the l
 
 &#91;embedded content: kago layers · public API on top, wire codec at the bottom\]
 
-Records travel up the right side: fetchers fill per-partition queues, and workers run the application's `Handler` on them. Control travels down the left: offset saves, assign and revoke. A consumer holds at most one connection per broker plus one to the coordinator. On a 3-broker cluster its fixed cost is 14 goroutines whatever the partition count (manager, heartbeat, refresher, 3 fetchers, a reader/writer pair on each of 4 connections), plus min(`MaxWorkers`, assigned partitions) workers.
+Records travel up the right side: fetchers fill per-partition queues, and workers run the application's `Handler` on them. Control travels down the left: offset saves, assign and revoke. A consumer holds at most one connection per broker plus one to the coordinator. On a 3-broker cluster its fixed cost is 14 goroutines whatever the partition count (manager, heartbeat, refresher, 3 fetchers, a reader/writer pair on each of 4 connections), plus min(`MaxWorkers`, assigned partitions) workers, and short-lived decode goroutines while a response is decoded.
 
 | Package | Responsibility | Goroutines |
 | --- | --- | --- |
@@ -119,9 +120,9 @@ A batch header is `baseOffset int64` · `batchLength int32` · `partitionLeaderE
 3. Verify **CRC-32C** (Castagnoli, `hash/crc32`) over attributes through the end of the batch.
 4. **Control batches** (attribute bit 5) carry transaction markers. Skip their records but still advance the position.
 5. After compaction a batch can hold fewer records than its offset span. The next position is `baseOffset + lastOffsetDelta + 1`, never `lastRecord.Offset + 1`.
-6. **Compression** is attribute bits 0–2. All four codecs Kafka uses are built in: gzip (stdlib), Snappy in Kafka's xerial framing and LZ4 frame format (`klauspost/compress`, `pierrec/lz4`), and Zstd (`klauspost/compress`). A `Codec` registry can replace any of them.
+6. **Compression** is attribute bits 0–2. All four codecs Kafka uses are built in: gzip (stdlib), Snappy in Kafka's xerial framing and LZ4 frame format (`klauspost/compress`, `pierrec/lz4`), and Zstd (`klauspost/compress`). A `Codec` registry can replace any of them. A codec's NewReader is called from several goroutines at once and must be safe for that. Until klauspost/compress is built in, registering its gzip reader through RegisterCodec is the recommended setup: it inflates about 1.6 times as fast as the standard library, and the adapter is a few lines (shown under Configuration).
 7. **Decompression is streamed, record by record,** never inflated whole. Decoding stops at a record boundary once `MaxBatchBytes` (default 32 MiB) of records is held; those records are delivered, and the next Fetch starts at the following offset. Kafka returns the same batch (a fetch offset inside a batch is allowed), kago skips what it already delivered without keeping it, and continues. An oversized batch therefore costs repeated decompression, never an error. The only fatal case is a single record larger than `MaxBufferedBytes`, which cannot be delivered within the configured memory ceiling.
-8. **Timestamps:** a record carries `Timestamp` and `TimestampType` (`CreateTime` or `LogAppendTime`). Kafka's "no timestamp" sentinel `-1` decodes to the zero `time.Time`, and kago's own metrics skip zero timestamps.
+8. **Timestamps:** a record carries `Timestamp` and `TimestampType` (`CreateTime` or `LogAppendTime`). Kafka's "no timestamp" sentinel `-1` decodes to the zero `time.Time`.
 9. Magic v0/v1 message sets are rejected; Kafka 4.0 removed those formats too (KIP-724).
 
 ## Network layer (`internal/conn`)
@@ -272,7 +273,7 @@ Today there is one membership, the classic protocol, which runs eager or coopera
 
 **Liveness versus progress**
 
-The session timeout proves the process is alive, because heartbeats come from a background goroutine. It does not prove the application is making progress: a stuck handler would hold its partition forever. So each worker also measures **the time a single `Handle` call has been running**. Time spent waiting for data never counts, so a broker outage with nothing to deliver cannot look like a stuck application. If one call exceeds `RebalanceTimeout`, the member reports it through `Events()` and leaves the group on purpose, the same rule as Java's `max.poll.interval.ms`.
+The session timeout proves the process is alive, because heartbeats come from a background goroutine. It does not prove the application is making progress: a stuck handler would hold its partition forever. So each worker also measures **the time a single `Handle` call has been running**. Time spent waiting for data never counts, so a broker outage with nothing to deliver cannot look like a stuck application. If one call exceeds `RebalanceTimeout`, kago cancels that call's context and reports `HandlerTimeout` through `Events()`. The call then fails like any other (see Handler errors): `RetryAttempts` and `OnHandlerError` decide, and the member stays in the group. Only a call that ignores its context and is still running `SessionTimeout` later makes the member leave the group on purpose, so its partitions move: the last resort that Java's `max.poll.interval.ms` applies at once. The check counts calls once a second instead of reading the clock per record, so it fires within about 2 s after the limit.
 
 **Static membership (opt-in)**
 
@@ -296,7 +297,7 @@ A member cut off from its coordinator keeps its partitions in its own view while
 
 ## Fetch pipeline and concurrency (`internal/fetch`)
 
-One fetch goroutine per read broker pulls for every owned partition that broker serves, and appends each partition's records to that partition's own queue; workers drain the queues. The queues exist only inside the consumer: there is still one Fetch request per broker carrying all its partitions.
+One fetch goroutine per read broker pulls for every owned partition that broker serves, and appends each partition's records to that partition's own queue; workers drain the queues. The queues exist only inside the consumer: there is still one Fetch request per broker carrying all its partitions. When a response holds records for more than one partition, the fetcher decodes those partitions in parallel, at most GOMAXPROCS at a time, then queues them in response order. Decompression and record parsing are most of a fetcher's CPU, so this keeps one busy broker from being limited to one core; each partition's records and offsets come out exactly as before.
 
 **Fetcher loop**
 
@@ -345,7 +346,7 @@ Memory is therefore bounded by `MaxBufferedBytes`, whatever the batch sizes or p
 1. **Connection:** at most 5 requests in flight (`MaxInFlight`); a sixth caller waits, cancellable by its `ctx`.
 2. **Fetcher:** exactly one Fetch outstanding per broker; the next is sent only after the previous response has been decoded and queued.
 3. **Eligibility:** a partition whose queue holds `MaxBufferedPerPartition` bytes is left out of the request. If none is eligible, the fetcher sleeps until a worker frees space (with a 100 ms re-check as a fallback).
-4. **Budget:** the fetcher reserves bytes from `MaxBufferedBytes` before sending; if none are left it blocks, and the data stays on the broker.
+4. **Budget:** the fetcher reserves bytes from `MaxBufferedBytes` before sending; if none are left it blocks, and the data stays on the broker. Records count at their decoded size, which compression can make many times the wire size. Before decoding each partition, the fetcher tops up its reservation from free budget without waiting, decodes no more than it holds, and leaves the rest on the broker to fetch again. When partitions decode in parallel, what it holds is split among them in proportion to their wire bytes, so together they still decode no more than it holds. Each batch is counted before it is queued, so a worker can never give back bytes that were not yet counted.
 5. **Workers** take records off the queues only as fast as handlers finish, and give the bytes back as they do.
 
 A slow handler therefore fills its own partition's queue, that partition drops out of requests, the shared budget eventually runs out, and the socket goes quiet. The overshoot is at most one response: Kafka always returns at least one whole batch.
@@ -385,13 +386,13 @@ One consumer processes its partitions in parallel, one worker per partition at a
 
 - **Worker count:** min(`MaxWorkers`, assigned partitions). `MaxWorkers = 0` (default) means one worker per assigned partition. A higher `MaxWorkers` never starts more workers than partitions. The count is recalculated on every rebalance: workers start when the assignment grows and exit when it shrinks.
 - **Why cap at all:** goroutines are cheap, so the cap exists to protect downstream systems, for example a database pool of 20 connections.
-- **Fewer workers than partitions:** a worker takes the next partition that has records, runs up to a quantum (100 records or 10 ms), then puts the partition back at the end of the ready list. A partition belongs to at most one worker at a time, so ordering holds; a hot partition cannot keep a worker, and a cold one waits at most one round.
+- **Fewer workers than partitions:** a worker takes the next partition that has records, runs up to a quantum (100 records or 10 ms, the time checked at least every 8 records), then puts the partition back at the end of the ready list. A partition belongs to at most one worker at a time, so ordering holds; a hot partition cannot keep a worker, and a cold one waits at most one round. With at least as many workers as partitions (the default), turns have no quantum: a partition keeps its worker until its queue is empty, because no other partition is waiting. Either way, a partition that gets new records wakes exactly one idle worker, never all of them.
 - **Ordering limit:** a partition is Kafka's unit of ordering, so one partition never runs faster than one worker. Heavily skewed keys call for more partitions.
 - **Handler context:** `Handle(ctx, r)` gets a context that kago cancels when the partition is revoked, when shutdown reaches its second phase, when the member fences itself after losing its session, and when one call runs past `RebalanceTimeout`. Cancelling `Run`'s context does not cancel handlers directly; it starts the graceful shutdown below. Handlers should pass `ctx` to downstream calls.
 - **Two-phase shutdown, bounded by `ShutdownTimeout` (default 20 s).** Phase 1 stops fetching and lets in-flight handlers finish with live contexts while heartbeats continue. Phase 2, at the deadline minus a reserve of min(1/4, 5 s), cancels handler contexts. The reserve covers the final offset save and the leave. `Run` returns within `ShutdownTimeout`, inside Kubernetes' default 30 s grace period.
 - **Commit point:** a record's offset becomes committable when its `Handle` returns nil (at-least-once) or when it is handed out (at-most-once), so the commit point per partition is simply the last such offset + 1. It sits behind a small internal interface, so a future per-key mode could swap in an out-of-order tracker without changing `Handler`.
 - **Panics** inside `Handle` are recovered and treated as a failed try, with the stack in the error.
-- **Handler errors:** a failed `Handle` is retried `RetryAttempts` times (default 1; zero or a negative value also means 1, so a wrong or forgotten setting never silently turns retries off; at-most-once mode does not retry). Before retry *n* the worker waits `Backoff(n)`, or retries immediately when `Backoff` is nil; the wait ends at once on revoke or shutdown. Every failed try is logged at warning level. When the retries run out, `OnHandlerError` decides: nil (default) stops `Run` with the error, and the record's offset is never saved, so nothing is lost. A hook that returns nil drops the record and moves on (`kago.Drop` logs and drops); a hook that sends the record elsewhere first is a dead-letter queue. The liveness clock measures each `Handle` call, not the waits between them.
+- **Handler errors:** a failed `Handle` is retried `RetryAttempts` times (default 1; zero or a negative value also means 1, so a wrong or forgotten setting never silently turns retries off; at-most-once mode does not retry). Before retry *n* the worker waits `Backoff(n)`, or retries immediately when `Backoff` is nil; the wait ends at once on revoke or shutdown. Every failed try is logged at warning level. When the retries run out, `OnHandlerError` decides: nil (default) stops `Run` with the error, and the record's offset is never saved, so nothing is lost. A hook that returns nil drops the record and moves on (`kago.Drop` logs and drops); a hook that sends the record elsewhere first is a dead-letter queue. A call cancelled for running past RebalanceTimeout is a failed try like any other; its error wraps context.DeadlineExceeded, so a hook can tell it apart. The liveness clock measures each `Handle` call, not the waits between them.
 - **Why one worker per partition only:** several workers inside one partition would raise throughput for slow handlers on few partitions, but it breaks ordering, lets one slow record hold back every later commit, widens the redelivery window after a crash and slows revocation. That complexity is not worth it in the core.
 
 ## Offsets and delivery semantics
@@ -545,7 +546,7 @@ type Config struct {
 
 	SessionTimeout    time.Duration // 45s; longer for static members
 	HeartbeatInterval time.Duration // 3s
-	RebalanceTimeout  time.Duration // 5m; also the max duration of one Handle call
+	RebalanceTimeout  time.Duration // 5m; also how long one Handle call runs before its ctx is cancelled
 	ShutdownTimeout   time.Duration // 20s; Run returns within it
 	MaxUnavailable    time.Duration // 2m; then Run returns ErrUnavailable
 
@@ -564,6 +565,20 @@ type Config struct {
 	OnAssigned func(ctx context.Context, tps []TopicPartition)
 	OnRevoked  func(ctx context.Context, tps []TopicPartition)
 }
+```
+
+**Faster gzip (recommended).** The built-in gzip uses the standard library. Registering `klauspost/compress`'s reader, once at startup, makes gzip topics decode about 1.6 times as fast, with no change to kago:
+
+```go
+import kgzip "github.com/klauspost/compress/gzip"
+
+type fastGzip struct{}
+
+func (fastGzip) NewReader(src []byte) (io.Reader, error) {
+	return kgzip.NewReader(bytes.NewReader(src))
+}
+
+func init() { kago.RegisterCodec(kago.CodecGzip, fastGzip{}) }
 ```
 
 `New` checks the whole config at once and reports every problem together: `host:port` brokers, a non-empty topic, `HeartbeatInterval` below `SessionTimeout`, `RebalanceTimeout` at least `SessionTimeout`, `MaxBatchBytes` and `MaxBufferedPerPartition` within `MaxBufferedBytes`, no negative durations or sizes. It warns about session timeouts outside the broker's usual bounds and about static membership with a short session. A second `Run` call returns an error.
@@ -646,10 +661,10 @@ type Attr struct{ Key, Value string }
 ```
 
 - **No dependencies, no adapters shipped.** Plugging in OpenTelemetry or Prometheus client\_golang is about 30 lines of user code; the README shows both.
-- **Default `nil`** means no-op instruments, created once in `New`; the hot path pays one interface call and no allocation.
+- **Default `nil` means no metrics and no per-record cost:** the worker reads no clock and makes no metrics call per record. With an adapter set, the only per-record instrument is the handler time, messaging.process.duration, recorded exactly at one clock read per record: a record's end time is the next record's start, read again after a batch change or an offset save. Counts are added once per batch. How far behind a partition is comes from kago.consumer.lag and the broker, not from per-record timestamps. The adapter alone decides; there is no other switch.
 - **Names** follow OpenTelemetry's messaging conventions where they exist, pinned to one version since those conventions are still in development: `messaging.client.consumed.messages`, `messaging.process.duration`, `messaging.client.operation.duration`, with `messaging.system=kafka`, `messaging.destination.name`, `messaging.consumer.group.name`. Client internals use a `kago.` prefix: `kago.consumer.lag`, `kago.buffer.bytes`, `kago.rebalances`, `kago.broker.connected`, `kago.commit.duration`.
 - **Lag** is reported here, not in `Health()`: the latest high watermark minus the next offset to process, per partition. It is real-time but disappears with the pod; broker-side lag (committed offset versus log end, from tools such as Burrow or `kafka-consumer-groups.sh`) is the one to alert on when consumers may be down.
-- **Cardinality:** the partition attribute is opt-in. Records with a zero timestamp are skipped in latency metrics.
+- **Cardinality:** the partition attribute is opt-in.
 
 **Logs**
 
@@ -749,6 +764,7 @@ Each decision favours a smaller, provably correct core over throughput or featur
 | Outage visibility | `Health()`, `Events()`, logs, metrics; `ErrUnavailable` after `MaxUnavailable` | Return every transient error | Blips stay silent and real outages are loud. |
 | Observability | Metrics interface with no-op default; `slog`, `slog.Default()` unless set | Bundled Prometheus or OpenTelemetry adapters | No dependencies and any backend fits. Cost: about 30 lines of user code per backend. |
 | Liveness clock | Duration of one `Handle` call; self-fencing after `SessionTimeout` without heartbeats | Time since the last poll | Waiting for data must not look like a stuck handler, and a cut-off member must stop. |
+| Stuck handler | Cancel the call at `RebalanceTimeout`; it fails through retries and `OnHandlerError`; leave the group only if it ignores its context for `SessionTimeout` more | Leave the group at once (Java) | One poison record should not move every partition of a healthy member, and leaving again on each new owner is a rebalance storm. Leaving stays for a goroutine that cannot be stopped. |
 | Record memory | Alias the fetch buffer | Copy each key and value | Zero allocations per record. Cost: one retained value pins its whole response. |
 | Compression | All four codecs built in, replaceable through `Codec` | gzip only | Any production topic decodes out of the box. Cost: two widely used dependencies (`klauspost/compress`, `pierrec/lz4`). |
 | Exactly-once | Not supported | Transactions | Needs a transactional producer. |
@@ -763,35 +779,36 @@ Every behaviour in this design has a test, run under the race detector. Most run
 - **Connection:** a scripted fake broker on `net.Pipe` covers correlation-ID mismatches, oversized frames, missing responses, `ctx` cancellation, backoff reset, TLS server names and client certificates, SASL PLAIN and SCRAM with bad credentials and re-authentication.
 - **Fake cluster (`internal/kfake`):** the wire protocol over localhost TCP for all 13 APIs, several brokers, a coordinator with static-membership and cooperative semantics, a test-only produce path, and fault injection (kill and restart brokers, move leaders and the coordinator, stall or drop connections, throttle, garbage frames, every codec).
 - **Group:** cooperative-sticky keeps owners and moves only what balance needs; members with different topics in one shared group all get their partitions; eager range still works; static restart without rebalance; duplicate instance IDs fenced; self-fencing after a lost session; mismatched assignors fail with a clear error.
-- **Processing:** strict order per partition; worker count follows `MaxWorkers` and rebalances; fairness with fewer workers than partitions; revoke waits for in-flight handlers; two-phase shutdown within `ShutdownTimeout`; retries, `Backoff`, `OnHandlerError`, `kago.Drop`; panics recovered.
+- **Processing:** strict order per partition; worker count follows `MaxWorkers` and rebalances; fairness with fewer workers than partitions; one wake-up per newly ready partition; revoke waits for in-flight handlers; two-phase shutdown within `ShutdownTimeout`; retries, `Backoff`, `OnHandlerError`, `kago.Drop`; panics recovered; a call past `RebalanceTimeout` cancelled and retried or handed to `OnHandlerError`, and a call that ignores its context makes the member leave.
 - **Delivery and commits:** at-least-once and at-most-once under `Periodic` and `Instant`, including crash and rebalance cases; a stuck partition never delays other partitions' commits; `SkipRevokeCommit`; stale-generation saves rejected; committed leader epochs.
-- **Prefetch:** buffered memory within `MaxBufferedBytes` plus one response; a hot partition does not starve others; `throttle_time_ms` honoured.
-- **Visibility:** `Health()`, `Events()`, logs and metrics during outages, missing topics and unreachable advertised addresses; `ErrUnavailable` after `MaxUnavailable`; a full `Events()` buffer never blocks; the no-op metrics path allocates nothing; a full-cluster outage logs a handful of lines, not a storm.
-- **Chaos (`TestChaos`, seeded and replayable):** 3 brokers, several consumers (static and dynamic, sharing a group across two topics), continuous production, random broker crashes, leader and coordinator moves, stalls, throttling, consumer crashes, rolling restarts, added partitions and garbage responses. Invariants: every record handled at least once, offsets strictly increasing within each ownership, commits never going backwards, memory within bounds, clean shutdown, no goroutine leaks. A 10-minute soak runs before each release.
+- **Prefetch:** buffered memory within `MaxBufferedBytes` plus one response, compressed data included at its decoded size; a batch a worker releases before the fetcher has counted it never leaks budget; partitions decoded in parallel keep their order and stay within the budget; a hot partition does not starve others; `throttle_time_ms` honoured.
+- **Visibility:** `Health()`, `Events()`, logs and metrics during outages, missing topics and unreachable advertised addresses; `ErrUnavailable` after `MaxUnavailable`; a full `Events()` buffer never blocks; with no metrics set, the per-record path reads no clock and allocates nothing; a full-cluster outage logs a handful of lines, not a storm.
+- **Chaos (`TestChaos`, seeded and replayable):** 3 brokers, several consumers (static and dynamic, sharing a group across two topics), continuous production with gzip batches mixed in, random broker crashes, leader and coordinator moves, stalls, throttling, consumer crashes, rolling restarts, added partitions and garbage responses. Invariants: every record handled at least once, offsets strictly increasing within each ownership, commits never going backwards, memory within bounds, clean shutdown, no goroutine leaks. A 10-minute soak runs before each release.
 - **Real brokers** (`//go:build integration`, Docker Compose): Kafka **2.4, 3.9, 4.0 and the latest 4.x**, plaintext and SASL\_SSL. Consume, resume, offset reset, the restart test (`docker restart kafka` mid-stream with no missing records), a 3-broker crash and recovery, and a shared group across two topics. Test data comes from the image's console producer.
 - **Benchmarks:** RecordBatch decode, raw versus `Typed` + `JSON`, end-to-end throughput (ns/op, allocs/op).
 - **Always on:** `-race`, `go vet`, and a goroutine count check after `Run` returns.
 
 ## Milestones
 
-Most of the core is built and verified; this version adds the items decided after the overnight review.
+Version 94 is built and verified; this version adds the fixes and decisions from the first benchmark and reliability runs.
 
 **Built and verified so far**
 
 - Version 45: wire codec, connections, cluster metadata, fetch with byte budget, per-partition workers, classic group protocol, broker offset store, fake cluster, `Health()` and `Events()`. Committed as `5e8dbee`.
 - Version 81: TLS, SASL (PLAIN, SCRAM), all codec wiring, `RetryAttempts`/`Backoff`/`OnHandlerError`, `Assignor` and `membership` interfaces, flexible-encoding primitives. Committed as `883d8dd`.
-- Overnight review, merged into the main line in the sandbox (not yet in the repo): leader assigns every member's topic, static membership, two-phase shutdown, self-fencing, missing-topic and advertised-listener handling, public `Assignor`, config validation, committed leader epochs, quieter logging, chaos testing.
+- Overnight review, committed with version 94: leader assigns every member's topic, static membership, two-phase shutdown, self-fencing, missing-topic and advertised-listener handling, public `Assignor`, config validation, committed leader epochs, quieter logging, chaos testing.
+- Version 94: topic-centric API, cooperative-sticky by default, streaming decompression, `Delivery` and `CommitMode`, the metrics interface, `TimestampType`, the 2.4 floor and the real-broker matrix. Committed as `c934613`, with real-broker test fixes in `15e3f1e`. LZ4, Snappy and Zstd are not built yet.
 
 **This version**
 
-1. **Topic-centric API:** `Config.Topic` replaces the topic list.
-2. **Cooperative-sticky assignor** as the default, with the subscription carrying owned partitions; eager range kept.
-3. **Streaming decompression** with refetch past `MaxBatchBytes`; the error only for a single record larger than `MaxBufferedBytes`.
-4. **`Delivery` and `CommitMode`:** soft at-most-once and `Instant` commits.
-5. **Observability:** the metrics interface with a no-op default, lag moved from `Health()` to metrics, `component=kago` on every log record, `slog.Default()` as the default logger.
-6. **Records:** `TimestampType`, zero time for missing timestamps.
-7. **LZ4, Snappy and Zstd** through their libraries, once packages can be installed.
-8. **Compatibility:** the doc's floor corrected to 2.4, and the real-broker matrix (2.4, 3.9, 4.0, latest 4.x).
+1. **Budget accounting:** each decoded batch is counted against the fetch's reservation before it is queued, so a worker that releases a batch early can no longer leak budget. The leak stalled consumption for good with gzip and 48 partitions.
+2. **Compressed data within `MaxBufferedBytes`:** records count at their decoded size, the reservation is topped up without waiting, decoding stops at what is held, and one decompression arena serves a partition's batches in a response instead of one per batch.
+3. **Per-record cost:** with no metrics set, no clock read and no metrics call per record; with metrics, one clock read and one instrument (handler time) per record, counts once per batch, and no record-age histogram; stuck detection by call counter; record slices sized from batch headers (at most 16k records); records passed by pointer inside the worker.
+4. **Waking workers:** a newly ready partition wakes one idle worker, not all; with at least as many workers as partitions, turns have no quantum.
+5. **Stuck handlers:** a call past `RebalanceTimeout` is cancelled and fails through `RetryAttempts` and `OnHandlerError`; the member leaves the group only if the call is still running `SessionTimeout` later.
+6. **Parallel decode:** a response's partitions are decoded in parallel (at most GOMAXPROCS at a time) and queued in response order, sharing what the fetcher holds of the budget.
+7. **Faster gzip, recommended:** registering `klauspost/compress`'s gzip through `RegisterCodec`, with the adapter shown under Configuration; codecs must be safe for concurrent use.
+8. **Go 1.26 minimum,** up from 1.24 (no longer supported by Go); the benchmark module uses 1.27.
 
 ## Open questions for review
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/volnyx/kago/internal/fetch"
 	"github.com/volnyx/kago/internal/kt"
+	"github.com/volnyx/kago/internal/obs"
 )
 
 func tp(p int32) kt.TopicPartition { return kt.TopicPartition{Topic: "t", Partition: p} }
@@ -489,5 +490,100 @@ func TestBackoffWaitEndsOnRevokeAndIsNotLiveness(t *testing.T) {
 	}
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("revoke waited %v for an hour-long backoff", time.Since(start))
+	}
+}
+
+// Expire cancels only the in-flight call: the retry gets a live context and
+// the partition keeps going.
+func TestExpireCancelsCallAndRetryGetsFreshContext(t *testing.T) {
+	started := make(chan struct{}, 1)
+	var calls, liveRetry atomic.Int32
+	h := func(ctx context.Context, r kt.Record) error {
+		if calls.Add(1) == 1 {
+			started <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if ctx.Err() == nil {
+			liveRetry.Add(1)
+		}
+		return nil
+	}
+	p := NewPool(context.Background(), h, Options{RetryAttempts: 1})
+	defer p.Close(context.Background())
+	q := fetch.NewQueue()
+	p.Assign([]PartitionSpec{{TP: tp(0), Queue: q, Gen: 1, Start: 0}})
+	q.Push(batch(1, 0, 0, 3))
+	<-started
+	if got := p.Expire(0); len(got) != 1 || got[0] != tp(0) {
+		t.Fatalf("expired %v", got)
+	}
+	eventually(t, 5*time.Second, func() bool { return calls.Load() == 4 }) // 1 expired + retry + 2 more
+	if liveRetry.Load() != 3 {
+		t.Fatalf("%d of 3 later calls had a live context", liveRetry.Load())
+	}
+	pts, err := p.Revoke(context.Background(), []kt.TopicPartition{tp(0)})
+	if err != nil || pts[tp(0)] != 3 {
+		t.Fatalf("commit point %v, err %v", pts, err)
+	}
+}
+
+// A call that runs out its retries after expiring fails with an error that
+// wraps context.DeadlineExceeded and the handler's own error; each call is
+// expired once.
+func TestExpiredCallErrorWrapsDeadlineExceeded(t *testing.T) {
+	started := make(chan struct{}, 4)
+	h := func(ctx context.Context, r kt.Record) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	errc := make(chan error, 1)
+	p := NewPool(context.Background(), h, Options{RetryAttempts: 1, OnError: func(_ kt.TopicPartition, _ int64, err error) { errc <- err }})
+	defer p.Close(context.Background())
+	q := fetch.NewQueue()
+	p.Assign([]PartitionSpec{{TP: tp(0), Queue: q, Gen: 1, Start: 0}})
+	q.Push(batch(1, 0, 0, 1))
+	for i := 0; i < 2; i++ { // the first try and its retry
+		<-started
+		eventually(t, 5*time.Second, func() bool { return len(p.Expire(0)) == 1 })
+	}
+	select {
+	case err := <-errc:
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("want DeadlineExceeded wrapping the handler's error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no error reported")
+	}
+}
+
+// Without metrics the worker reads no clock per record; with metrics, about
+// one per record.
+func TestClockReadsPerRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		metrics bool
+		max     int64
+		min     int64
+	}{{"no metrics", false, 40, 0}, {"metrics", true, 1 << 20, 1000}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads, done atomic.Int64
+			opts := Options{Now: func() time.Time { reads.Add(1); return time.Now() }}
+			if tc.metrics {
+				opts.Metrics = obs.New(obs.Nop{}, "t", "g")
+			}
+			p := NewPool(context.Background(), func(context.Context, kt.Record) error { done.Add(1); return nil }, opts)
+			defer p.Close(context.Background())
+			q := fetch.NewQueue()
+			p.Assign([]PartitionSpec{{TP: tp(0), Queue: q, Gen: 1, Start: -1}})
+			for b := 0; b < 10; b++ {
+				q.Push(batch(1, 0, b*100, 100))
+			}
+			eventually(t, 5*time.Second, func() bool { return done.Load() == 1000 })
+			if n := reads.Load(); n > tc.max || n < tc.min {
+				t.Fatalf("%d clock reads for 1000 records (want %d..%d)", n, tc.min, tc.max)
+			}
+		})
 	}
 }

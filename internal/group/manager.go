@@ -791,9 +791,17 @@ func (m *Manager) stable(ctx context.Context) error {
 				m.st.Emit(kt.MembershipLost, m.ownedTPs(), err)
 				return &errRejoin{resetMember: true, noSave: true, reason: err}
 			}
-			if stuck := m.pool.Stuck(m.opts.RebalanceTimeout); len(stuck) > 0 {
-				m.st.Emit(kt.HandlerTimeout, stuck, fmt.Errorf("kago: Handle running longer than RebalanceTimeout (%v)", m.opts.RebalanceTimeout))
-				return &errRejoin{leave: true, resetMember: true, stuck: stuck, reason: errors.New("handler exceeded RebalanceTimeout")}
+			if expired := m.pool.Expire(m.opts.RebalanceTimeout); len(expired) > 0 {
+				// The call fails like any other try: RetryAttempts and
+				// OnHandlerError decide, and the member stays in the group.
+				err := fmt.Errorf("kago: Handle ran longer than RebalanceTimeout (%v); its context was cancelled", m.opts.RebalanceTimeout)
+				m.log.Warn("kago: handler ran past RebalanceTimeout; cancelling it", "partitions", fmt.Sprint(expired), "limit", m.opts.RebalanceTimeout)
+				m.st.Emit(kt.HandlerTimeout, expired, err)
+			}
+			if stuck := m.pool.Stuck(m.opts.RebalanceTimeout + m.opts.SessionTimeout); len(stuck) > 0 {
+				// Last resort: the call ignored its cancelled context.
+				m.st.Emit(kt.HandlerTimeout, stuck, fmt.Errorf("kago: Handle still running SessionTimeout (%v) after its context was cancelled; leaving the group", m.opts.SessionTimeout))
+				return &errRejoin{leave: true, resetMember: true, stuck: stuck, reason: errors.New("handler ignored its cancelled context")}
 			}
 			if m.unavailable() {
 				return kt.ErrUnavailable

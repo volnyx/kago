@@ -1,6 +1,6 @@
 module github.com/volnyx/kago/bench
 
-go 1.24.7
+go 1.27
 
 require github.com/volnyx/kago v0.0.0
 

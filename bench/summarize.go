@@ -29,6 +29,15 @@ type row struct {
 	TotalSec         float64 // process start to last record, group join included
 	CPUSec           float64 // user+sys of the whole process (GNU time)
 	MaxRSSMB         float64 // GNU time
+	// Go clients only (zero for Java and for logs from older bench builds).
+	Runtime    bool
+	GCCycles   float64
+	GCPauseMs  float64
+	AllocBRec  float64
+	MallocsRec float64
+	PeakHeapMB float64
+	Goroutines float64
+	NetRxMB    float64
 }
 
 func parseLog(path string) (row, error) {
@@ -59,6 +68,9 @@ func parseLog(path string) (row, error) {
 				return r, fmt.Errorf("%s: %v", path, err)
 			}
 			r.Records, r.SteadyRecPerSec, r.SteadyMBPerSec, r.TotalSec = res.Records, res.RecPerSec, res.MBPerSec, res.TotalSec
+			r.Runtime = res.AllocBRec > 0
+			r.GCCycles, r.GCPauseMs, r.AllocBRec, r.MallocsRec = float64(res.GCCycles), res.GCPauseMs, res.AllocBRec, res.MallocRec
+			r.PeakHeapMB, r.Goroutines, r.NetRxMB = res.PeakHeapMB, float64(res.PeakGorout), res.NetRxMB
 			sawResult = true
 		case strings.HasPrefix(line, "JAVA "):
 			// start.time, end.time, data.consumed.in.MB, MB.sec, data.consumed.in.nMsg,
@@ -176,6 +188,10 @@ func summarize(dir string, w io.Writer) error {
 			ok, n                                int
 			rps, mbps, total, cpuPerM, rss, sprd float64
 			fails                                []string
+			cores                                float64
+			rt                                   bool
+			gc, pause, alloc, mallocs, heap, gor float64
+			net                                  float64 // MiB received per 1M records
 		}
 		var lines []line
 		for k, rs := range groups {
@@ -183,7 +199,8 @@ func summarize(dir string, w io.Writer) error {
 				continue
 			}
 			l := line{client: k.client, n: len(rs)}
-			var rps, mbps, total, cpu, rss []float64
+			var rps, mbps, total, cpu, rss, cores []float64
+			var gc, pause, alloc, mallocs, heap, gor, net []float64
 			for _, r := range rs {
 				if r.Failed != "" {
 					l.fails = append(l.fails, r.Failed)
@@ -197,7 +214,26 @@ func summarize(dir string, w io.Writer) error {
 					cpu = append(cpu, r.CPUSec/float64(r.Records)*1e6)
 				}
 				rss = append(rss, r.MaxRSSMB)
+				// Go clients: over the steady window (first to last record), so
+				// group-join time does not dilute it; startup CPU is small.
+				// Java: over the whole process, since JVM start costs real CPU.
+				if steady := float64(r.Records) / r.SteadyRecPerSec; r.Runtime && r.SteadyRecPerSec > 0 && steady > 0 {
+					cores = append(cores, r.CPUSec/steady)
+				} else if r.TotalSec > 0 {
+					cores = append(cores, r.CPUSec/r.TotalSec)
+				}
+				if r.Runtime {
+					l.rt = true
+					gc, pause, alloc, mallocs = append(gc, r.GCCycles), append(pause, r.GCPauseMs), append(alloc, r.AllocBRec), append(mallocs, r.MallocsRec)
+					heap, gor = append(heap, r.PeakHeapMB), append(gor, r.Goroutines)
+					if r.Records > 0 {
+						net = append(net, r.NetRxMB/float64(r.Records)*1e6)
+					}
+				}
 			}
+			l.cores = median(cores)
+			l.gc, l.pause, l.alloc, l.mallocs = median(gc), median(pause), median(alloc), median(mallocs)
+			l.heap, l.gor, l.net = median(heap), median(gor), median(net)
 			l.rps, l.mbps, l.total, l.cpuPerM, l.rss, l.sprd = median(rps), median(mbps), median(total), median(cpu), median(rss), spread(rps)
 			lines = append(lines, l)
 		}
@@ -213,6 +249,20 @@ func summarize(dir string, w io.Writer) error {
 			}
 			fmt.Fprintf(w, "| %s | %.0f | %.1f | %.0f%% | %.2f | %.2f | %.0f | %d/%d |\n",
 				l.client, l.rps, l.mbps, l.sprd, l.total, l.cpuPerM, l.rss, l.ok, l.n)
+		}
+		fmt.Fprintf(w, "\nFootprint, %s (medians; cores = CPU s / steady s for Go clients, / total s for Java; Go runtime columns are for Go clients only):\n\n", wl)
+		fmt.Fprintln(w, "| client | cores used | CPU s per 1M | max RSS MiB | peak heap MiB | alloc B/record | allocs/record | GC cycles | GC pause ms | goroutines | MiB received per 1M |")
+		fmt.Fprintln(w, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+		for _, l := range lines {
+			if l.ok == 0 {
+				continue
+			}
+			if !l.rt {
+				fmt.Fprintf(w, "| %s | %.2f | %.2f | %.0f | – | – | – | – | – | – | – |\n", l.client, l.cores, l.cpuPerM, l.rss)
+				continue
+			}
+			fmt.Fprintf(w, "| %s | %.2f | %.2f | %.0f | %.0f | %.0f | %.2f | %.0f | %.1f | %.0f | %.0f |\n",
+				l.client, l.cores, l.cpuPerM, l.rss, l.heap, l.alloc, l.mallocs, l.gc, l.pause, l.gor, l.net)
 		}
 	}
 	return nil

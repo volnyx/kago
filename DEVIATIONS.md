@@ -1,4 +1,4 @@
-# Deviations from the design doc (rev 94)
+# Deviations from the design doc (rev 116, version 95)
 
 Each entry gives the doc section, what the doc says, what the code does, and
 why. Entries marked **doc should change** or **doc decision** need a decision
@@ -18,6 +18,11 @@ Numbers are stable across iterations; gaps are resolved entries.
   decompression (entries 27, 34).
 - draft S2 (`Health.Lag`, `TotalLag`, `BufferedBytes`): removed from `Health`;
   lag and buffered bytes are metrics.
+
+**Resolved by version 95 (doc rev 116):**
+- 28, first half (`kago.record.age`): dropped. Handler time is the only
+  per-record instrument, and the doc no longer mentions zero timestamps in
+  metrics. The rest of entry 28 stands.
 
 ## 3. Fetch `max_bytes` is the budget reservation, not `FetchMaxBytes` (doc should change)
 
@@ -57,7 +62,9 @@ Numbers are stable across iterations; gaps are resolved entries.
 - **Doc says:** a fixed cost of 14 goroutines on 3 brokers, plus workers.
 - **Code does:** that holds for long-lived goroutines. Short-lived helpers come
   on top: one per interruptible fetch step, one per async offset save, and one
-  per `Revoke`/`WaitIdle` watcher.
+  per `Revoke`/`WaitIdle` watcher. Version 95 adds up to GOMAXPROCS-1 decode
+  goroutines while a response with several partitions is decoded; the doc
+  mentions these, but not the others.
 - **Why:** this lets a fetcher abandon a long poll as soon as a partition is
   moved or revoked. The doc's count could say "long-lived".
 
@@ -99,10 +106,16 @@ Numbers are stable across iterations; gaps are resolved entries.
 
 - **Section:** Liveness versus progress.
 - **Doc says:** the member "leaves the group on purpose".
-- **Code does:** emits `HandlerTimeout`, saves commit points (only completed
-  records), sends `LeaveGroup` and then waits for the stuck call to return,
-  because a goroutine can't be killed. Only then does it rejoin with a fresh
-  member ID. The same path runs when a revoke times out waiting for a handler.
+- **Code does (version 95):**
+  - At `RebalanceTimeout`, kago cancels the call's context (cause wraps
+    `context.DeadlineExceeded`) and emits `HandlerTimeout`. The error goes
+    through retries and `OnHandlerError`, and membership is kept. This is the
+    doc's own behaviour now.
+  - The leave path below runs only if the call still runs `SessionTimeout`
+    later: kago saves commit points (only completed records), sends
+    `LeaveGroup` and then waits for the stuck call to return, because a
+    goroutine can't be killed. Only then does it rejoin with a fresh member ID.
+  - The same path runs when a revoke times out waiting for a handler.
 - **Why:** rejoining while the old call still runs could put two handlers on
   one partition and break ordering.
 
@@ -318,20 +331,21 @@ Numbers are stable across iterations; gaps are resolved entries.
   64 KiB arena chunks, and stops at a record boundary at `MaxBatchBytes`
   (`wire.DecodeRecords`, `Limits`). The rev-81 `Decompress`/`LimitedCodec`
   pair and the fatal `ErrBatchTooLarge` path are gone.
+- **Version 95:** the doc now requires `NewReader` to be safe for
+  concurrent use (partitions decode in parallel) and recommends klauspost gzip
+  through `RegisterCodec`. The rev 96 codec module builds on this interface.
 - **Decision needed:** confirm this shape for the public `Codec`.
 
-## 28. One extra instrument, `kago.record.age` (doc decision)
+## 28. Which operations `messaging.client.operation.duration` covers (doc should say)
 
 - **Section:** Observability, metrics.
-- **Doc says:** "Records with a zero timestamp are skipped in latency
-  metrics", but none of the named instruments uses record timestamps.
-- **Code does:** adds `kago.record.age` (seconds from the record's timestamp
-  to its handoff), recorded only for non-zero timestamps. Also, the doc names
+- **Resolved in version 95:** the `kago.record.age` histogram is dropped, and
+  the doc's zero-timestamp rule is gone.
+- **Still open:** the doc names
   `messaging.client.operation.duration` without saying which operations: kago
   records each Fetch round trip with `messaging.operation.name=fetch`; offset
   saves go to `kago.commit.duration`. Names follow OTel semconv v1.27.0.
-- **Decision needed:** keep the age histogram (and its name), or drop the
-  zero-timestamp rule.
+- **Doc should say:** which operations the duration covers.
 
 ## 29. How the partition attribute is opted into (doc decision)
 
@@ -430,5 +444,6 @@ Numbers are stable across iterations; gaps are resolved entries.
 
 ## Progress note
 
-All eight "This version" items are implemented. Item 7 (LZ4, Snappy, Zstd
-through their libraries) remains the one expected gap (entry 18).
+Version 95: all eight "This version" items of doc rev 116 are implemented.
+LZ4, Snappy and Zstd remain the one expected gap (entry 18); they are planned
+for rev 96 as the `kago/codec` companion module.

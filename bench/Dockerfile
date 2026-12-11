@@ -17,10 +17,12 @@ RUN go get github.com/twmb/franz-go/pkg/kgo@latest \
            github.com/IBM/sarama@latest \
            github.com/segmentio/kafka-go@latest \
            github.com/confluentinc/confluent-kafka-go/v2/kafka@latest \
+           github.com/klauspost/compress@latest \
  && go mod tidy \
  && CGO_ENABLED=1 go build -tags thirdparty -trimpath -o /out/bench . \
  && { go version; go list -m github.com/twmb/franz-go github.com/IBM/sarama \
-        github.com/segmentio/kafka-go github.com/confluentinc/confluent-kafka-go/v2; } > /out/versions.txt
+        github.com/segmentio/kafka-go github.com/confluentinc/confluent-kafka-go/v2 \
+        github.com/klauspost/compress; } > /out/versions.txt
 
 FROM eclipse-temurin:21-jre-noble
 RUN apt-get update && apt-get install -y --no-install-recommends time \
@@ -32,5 +34,6 @@ COPY bench/gen-payload.sh /usr/local/bin/gen-payload
 RUN chmod +x /usr/local/bin/gen-payload \
  && gen-payload 512 20000 > /payload-512.txt \
  && gen-payload 100 20000 > /payload-100.txt \
+ && gen-payload 4096 5000 > /payload-4096.txt \
  && ls /opt/kafka/libs | grep '^kafka-clients' | sed 's/^/java client: /' >> /versions.txt \
  && java -version 2>&1 | head -1 | sed 's/^/jvm: /' >> /versions.txt

@@ -257,7 +257,19 @@ var ErrUnavailable = kt.ErrUnavailable
 // Codec decompresses one RecordBatch records section as a stream: kago reads
 // it record by record and never inflates a whole batch. gzip is built in;
 // Snappy, LZ4 and Zstd have their slots ready but need their libraries (see
-// DEVIATIONS.md); RegisterCodec replaces any of them.
+// DEVIATIONS.md); RegisterCodec replaces any of them. NewReader is called
+// from several goroutines at once and must be safe for that.
+//
+// For gzip topics, registering klauspost/compress's reader is recommended (it
+// inflates about 1.6 times as fast as the standard library):
+//
+//	type fastGzip struct{}
+//
+//	func (fastGzip) NewReader(src []byte) (io.Reader, error) {
+//		return kgzip.NewReader(bytes.NewReader(src)) // github.com/klauspost/compress/gzip
+//	}
+//
+//	func init() { kago.RegisterCodec(kago.CodecGzip, fastGzip{}) }
 type Codec = wire.Codec
 
 // Kafka compression codec IDs, for RegisterCodec.
@@ -316,12 +328,14 @@ func (m CommitMode) String() string {
 	return fmt.Sprintf("CommitMode(%d)", int(m))
 }
 
-// Metrics creates kago's instruments; nil Config.Metrics means a no-op that
-// costs one interface call and no allocation. Names follow OpenTelemetry's
+// Metrics creates kago's instruments; nil Config.Metrics means no metrics and
+// no per-record cost. Names follow OpenTelemetry's
 // messaging conventions (messaging.client.consumed.messages,
 // messaging.process.duration, messaging.client.operation.duration) with
 // kago.* internals (kago.consumer.lag, kago.buffer.bytes, kago.rebalances,
-// kago.broker.connected, kago.commit.duration, kago.record.age).
+// kago.broker.connected, kago.commit.duration). With an adapter set, the
+// only per-record instrument is messaging.process.duration (handler time);
+// counts are added once per batch.
 type Metrics = obs.Metrics
 
 // Counter adds to a monotonic sum.
@@ -378,7 +392,7 @@ type Config struct {
 
 	SessionTimeout    time.Duration // 45s; longer for static members
 	HeartbeatInterval time.Duration // 3s
-	RebalanceTimeout  time.Duration // 5m; also the max duration of one Handle call
+	RebalanceTimeout  time.Duration // 5m; also how long one Handle call runs before its ctx is cancelled
 	ShutdownTimeout   time.Duration // 20s; Run returns within it after ctx is cancelled (keep it under the pod's grace period)
 	MaxUnavailable    time.Duration // 2m; then Run returns ErrUnavailable
 

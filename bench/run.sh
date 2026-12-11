@@ -7,6 +7,12 @@
 #   CLIENTS="kago franz" REPS=5 bench/run.sh        # a subset, more repetitions
 #   KAFKA_IMAGE=apache/kafka:3.9.1 bench/run.sh     # another broker version
 #   KEEP=1 bench/run.sh                             # keep the broker and its data
+#   HANDLER="-handler-spin 10us" bench/run.sh        # a handler that costs CPU (Java skipped)
+#   BUILD=0 IMAGE=kago-bench:exp bench/run.sh       # use an image built elsewhere
+#
+# A client may be given as label:client@ENV=V+ENV=V, to run a client under
+# its own label with extra environment, e.g. "kago-kp:kago-kp" or
+# "kago-noclock:kago@KAGO_SOME_SWITCH=1".
 #
 # Results: bench/results/<timestamp>/summary.md (plus raw logs per run).
 set -euo pipefail
@@ -25,19 +31,25 @@ root="$(dirname "$here")"
 : "${CLIENT_MEM:=2g}"
 : "${BROKER_CPUS:=2}"
 : "${KEEP:=0}"
+: "${HANDLER:=}"                             # extra bench flags, e.g. -handler-sleep 100us
+: "${IMAGE:=kago-bench:latest}"
+: "${BUILD:=1}"
+: "${OUT:=}"                                 # results directory (default: a new timestamped one)
 export KAFKA_IMAGE BROKER_CPUS
 
 net=kago-bench_default
-img=kago-bench:latest
-out="$here/results/$(date +%Y%m%d-%H%M%S)"
+img=$IMAGE
+out="${OUT:-$here/results/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$out"
 exec > >(tee "$out/run.log") 2>&1
 
 compose() { docker compose -f "$here/compose.yml" "$@"; }
 tool() { docker run --rm --network "$net" "$img" "$@"; }
 
-echo "== building the benchmark image (first build downloads clients; takes a few minutes)"
-docker build -t "$img" -f "$here/Dockerfile" --build-arg JAVA_KAFKA_IMAGE="$JAVA_KAFKA_IMAGE" "$root"
+if [ "$BUILD" = 1 ]; then
+	echo "== building the benchmark image (first build downloads clients; takes a few minutes)"
+	docker build -t "$img" -f "$here/Dockerfile" --build-arg JAVA_KAFKA_IMAGE="$JAVA_KAFKA_IMAGE" "$root"
+fi
 
 echo "== starting $KAFKA_IMAGE"
 compose up -d --wait
@@ -48,6 +60,7 @@ if [ "$KEEP" != 1 ]; then trap 'compose down -v >/dev/null 2>&1 || true' EXIT; f
 	echo "broker: $KAFKA_IMAGE (cpus=$BROKER_CPUS)"
 	echo "clients: cpus=$CLIENT_CPUS memory=$CLIENT_MEM, one at a time"
 	echo "partitions: $PARTITIONS, repetitions: $REPS (+1 warm-up)"
+	echo "handler: ${HANDLER:-count only}"
 	echo "docker: $(docker info --format '{{.OperatingSystem}}, {{.Architecture}}, {{.NCPU}} CPUs, {{.MemTotal}} bytes')"
 	echo "host: $(uname -sm)"
 	docker run --rm "$img" cat /versions.txt
@@ -56,7 +69,7 @@ if [ "$KEEP" != 1 ]; then trap 'compose down -v >/dev/null 2>&1 || true' EXIT; f
 # Load each workload's topic once; reuse it when it already holds enough data.
 for wl in $WORKLOADS; do
 	IFS=: read -r name n size comp <<<"$wl"
-	topic="bench-$name"
+	topic="bench-$name-p$PARTITIONS"
 	have=$(tool /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server kafka:9092 --topic "$topic" --time -1 2>/dev/null \
 		| awk -F: '{s += $3} END {print s + 0}' || true) # the topic may not exist yet
 	if [ "${have:-0}" -ge "$n" ]; then
@@ -74,42 +87,63 @@ for wl in $WORKLOADS; do
 		compression.type="$comp" | tail -1
 done
 
-run_one() { # client workload-name topic records rep
-	local client=$1 name=$2 topic=$3 n=$4 rep=$5
-	local group="bench-$client-$name-$rep-$RANDOM$RANDOM"
-	local log="$out/$name/$client-$rep.log"
-	local limits=(--rm --network "$net" --cpus "$CLIENT_CPUS" --memory "$CLIENT_MEM" -e GOMAXPROCS="$CLIENT_CPUS")
+run_one() { # client-spec workload-name topic records rep
+	local spec=$1 name=$2 topic=$3 n=$4 rep=$5
+	local cimg=$img
+	if [[ $spec == *%* ]]; then # label:client@envs%image runs that client from another image
+		cimg=${spec##*%}
+		spec=${spec%\%*}
+	fi
+	local base=${spec%%@*} envs=()
+	local label=${base%%:*} client=${base#*:}
+	if [[ $spec == *@* ]]; then
+		local e
+		IFS=+ read -r -a e <<<"${spec#*@}"
+		for x in "${e[@]}"; do envs+=(-e "$x"); done
+	fi
+	local group="bench-$label-$name-$rep-$RANDOM$RANDOM"
+	local log="$out/$name/$label-$rep.log"
+	local limits=(--rm --network "$net" --cpus "$CLIENT_CPUS" --memory "$CLIENT_MEM" -e GOMAXPROCS="$CLIENT_CPUS" ${envs[@]+"${envs[@]}"})
 	mkdir -p "$out/$name"
 	echo "WANT $n" >"$log"
 	local code=0
 	if [ "$client" = java ]; then
-		docker run "${limits[@]}" "$img" sh -c '
+		docker run "${limits[@]}" "$cimg" sh -c '
 			/usr/bin/time -o /tmp/t -f "TIME %e %U %S %M" \
 				/opt/kafka/bin/kafka-consumer-perf-test.sh --bootstrap-server kafka:9092 \
 				--topic "$0" --messages "$1" --group "$2" --hide-header --timeout 60000 \
 				| sed "s/^/JAVA /"
 			cat /tmp/t' "$topic" "$n" "$group" >>"$log" 2>&1 || code=$?
 	else
-		docker run "${limits[@]}" "$img" /usr/bin/time -f "TIME %e %U %S %M" \
-			bench -client "$client" -brokers kafka:9092 -topic "$topic" -group "$group" \
-			-records "$n" -timeout 10m >>"$log" 2>&1 || code=$?
+		# GNU time writes to its own file, printed after the run: on the shared
+		# stream its line could land inside the client's RESULT line.
+		docker run "${limits[@]}" "$cimg" sh -c '
+			/usr/bin/time -o /tmp/t -f "TIME %e %U %S %M" bench "$@"; c=$?
+			cat /tmp/t; exit $c' sh \
+			-client "$client" -brokers kafka:9092 -topic "$topic" -group "$group" \
+			-records "$n" -timeout "${RUN_TIMEOUT:-10m}" $HANDLER >>"$log" 2>&1 || code=$?
 	fi
 	[ "$code" = 0 ] || echo "FAIL exit $code" >>"$log"
 	local res
-	res=$(grep -E '^(RESULT|JAVA|FAIL)' "$log" | tail -1 | cut -c1-160)
-	printf '%-10s %-10s rep %d  %s\n' "$name" "$client" "$rep" "$res"
+	res=$(grep -E '^(RESULT|JAVA|FAIL)' "$log" | tail -1 | cut -c1-160 || true)
+	printf '%-10s %-12s rep %d  %s\n' "$name" "$label" "$rep" "$res"
 	sleep 2
 }
 
 # Rep 0 warms the page cache and the broker JIT and is not reported. The
 # client order rotates each repetition so drift does not favour one client.
 read -r -a cl <<<"$CLIENTS"
+if [ -n "$HANDLER" ]; then # the Java perf tool has no handler to slow down
+	keep=()
+	for c in "${cl[@]}"; do b=${c%%@*}; [ "${b#*:}" = java ] || keep+=("$c"); done
+	cl=("${keep[@]}")
+fi
 for rep in $(seq 0 "$REPS"); do
 	for wl in $WORKLOADS; do
 		IFS=: read -r name n size comp <<<"$wl"
 		for i in "${!cl[@]}"; do
 			c=${cl[$(((i + rep) % ${#cl[@]}))]}
-			run_one "$c" "$name" "bench-$name" "$n" "$rep"
+			run_one "$c" "$name" "bench-$name-p$PARTITIONS" "$n" "$rep"
 		done
 	done
 done

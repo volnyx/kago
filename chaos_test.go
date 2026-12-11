@@ -164,7 +164,8 @@ func TestChaos(t *testing.T) {
 		return counts[topic]
 	}
 
-	// Producer: steady traffic to random partitions, values of 100-2000 bytes.
+	// Producer: steady traffic to random partitions, values of 100-2000 bytes;
+	// every fifth write is a gzip batch of 1-40 records.
 	var produced atomic.Int64
 	prodStop := make(chan struct{})
 	var bg sync.WaitGroup
@@ -180,6 +181,17 @@ func TestChaos(t *testing.T) {
 			}
 			topic := []string{"a", "b"}[prng.Intn(2)]
 			p := prng.Int31n(partsOf(topic))
+			if i%5 == 4 {
+				// A gzip batch: highly compressible values decode to many times
+				// the fetched bytes, which stresses the memory budget.
+				recs := make([]kfake.Rec, 1+prng.Intn(40))
+				for j := range recs {
+					recs[j] = kfake.Rec{Key: []byte(strconv.Itoa(i) + "-" + strconv.Itoa(j)), Value: make([]byte, 100+prng.Intn(1900))}
+				}
+				f.ProduceBatch(topic, p, kfake.BatchOpts{Gzip: true}, recs...)
+				produced.Add(int64(len(recs)))
+				continue
+			}
 			f.Produce(topic, p, kfake.Rec{Key: []byte(strconv.Itoa(i)), Value: make([]byte, 100+prng.Intn(1900))})
 			produced.Add(1)
 		}

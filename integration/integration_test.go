@@ -413,7 +413,11 @@ func TestThreeBrokerReturns(t *testing.T) {
 	})
 	topic := uniq(t)
 	createTopic(t, containerOf(1), topic, 6, 3)
-	_, snap := snapshot(t, topic)
+	var snap *cluster.Snapshot
+	eventually(t, 30*time.Second, "leaders of the new topic known", func() bool {
+		_, snap = snapshot(t, topic) // metadata lags topic creation
+		return len(snap.Leaders) == 6
+	})
 	leads := 0
 	for _, l := range snap.Leaders {
 		if l.ID == 3 {

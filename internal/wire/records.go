@@ -122,6 +122,7 @@ type streamSource struct {
 	r        *bufio.Reader
 	arena    []byte
 	retained int64 // arena bytes allocated
+	room     int64 // bytes the caller may still hold; a new chunk is no larger
 }
 
 func (s *streamSource) length() (int64, error) { return binary.ReadVarint(s.r) }
@@ -135,7 +136,7 @@ func (s *streamSource) skip(n int64) error {
 
 func (s *streamSource) body(n int64) ([]byte, error) {
 	if int64(cap(s.arena)-len(s.arena)) < n {
-		s.arena = make([]byte, 0, max(n, arenaChunk))
+		s.arena = make([]byte, 0, max(n, min(arenaChunk, s.room)))
 		s.retained += int64(cap(s.arena))
 	}
 	l := len(s.arena)
@@ -170,7 +171,18 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 		maxRecord = math.MaxInt32
 	}
 	res := DecodeResult{Next: fetchOffset}
+	// Size the record slices once from the batch headers instead of growing
+	// them by append. Bounded: the header counts are not trusted, and a
+	// capped decode may stop long before the end of the set.
+	if n := min(countRecords(set), 1<<14); n > 0 {
+		res.Records = make([]kt.Record, 0, n)
+		res.Epochs = make([]int32, 0, n)
+	}
 	var held int64 // record bytes delivered by this call
+	// One stream state for all compressed batches of this call: they share the
+	// arena (a small batch does not pin a whole chunk) and the bufio reader.
+	var ss streamSource
+	var counted int64 // ss.retained already added to res.Retained
 	for len(set) >= 12 {
 		base := int64(binary.BigEndian.Uint64(set[0:8]))
 		blen := int32(binary.BigEndian.Uint32(set[batchLenOffset:12]))
@@ -230,7 +242,12 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			if err != nil {
 				return res, ErrCorrupt(fmt.Sprintf("decompress codec %d: %v", c, err))
 			}
-			stream = &streamSource{r: bufio.NewReaderSize(r, 32<<10)}
+			if ss.r == nil {
+				ss.r = bufio.NewReaderSize(r, 32<<10)
+			} else {
+				ss.r.Reset(r)
+			}
+			stream = &ss
 			src = stream
 		} else {
 			if int64(count) > int64(len(data))/minRecordLength+1 {
@@ -264,7 +281,15 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 				}
 				continue
 			}
-			if held > 0 && held+l > maxBatch {
+			// Streamed records live in arena chunks, so what this call keeps
+			// alive is the chunks allocated, not just the record bytes.
+			holding := held
+			newChunk := false
+			if stream != nil {
+				holding = max(held, res.Retained+ss.retained-counted)
+				newChunk = int64(cap(ss.arena)-len(ss.arena)) < l
+			}
+			if held > 0 && (held+l > maxBatch || newChunk && holding+l > maxBatch) {
 				res.Next = max(res.Next, off)
 				res.Truncated = true
 				stopped = true
@@ -273,6 +298,7 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			if l > maxRecord {
 				return res, fmt.Errorf("%w: %s-%d offset %d is %d bytes, limit %d", ErrRecordTooLarge, topic, partition, off, l, maxRecord)
 			}
+			ss.room = maxBatch - holding
 			body, err := src.body(l)
 			if err != nil {
 				return res, ErrCorrupt("record body")
@@ -319,7 +345,8 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			kept++
 		}
 		if stream != nil {
-			res.Retained += stream.retained
+			res.Retained += ss.retained - counted
+			counted = ss.retained
 		} else if kept > 0 {
 			res.Retained += int64(len(batch)) // records alias the fetch buffer
 		}
@@ -533,4 +560,25 @@ func DecodeAssignment(b []byte) (Assignment, error) {
 		a.UserData = d.BytesField()
 	}
 	return a, d.Err()
+}
+
+// countRecords sums the record counts of the complete batches in set, capped
+// so a corrupt header cannot force a huge allocation. (Compressed batches can
+// hold more records than their bytes suggest, so the cap is a fixed one.)
+func countRecords(set []byte) int {
+	total, limit := 0, 1<<20
+	for len(set) >= batchHeaderLen {
+		blen := int(int32(binary.BigEndian.Uint32(set[batchLenOffset:12])))
+		if blen < minBatchLength || 12+blen > len(set) {
+			break
+		}
+		if c := int(int32(binary.BigEndian.Uint32(set[57:61]))); c > 0 {
+			total += c
+		}
+		set = set[12+blen:]
+	}
+	if total > limit {
+		total = limit
+	}
+	return total
 }

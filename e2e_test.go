@@ -279,6 +279,67 @@ func TestLivenessStuckHandlerLeavesGroup(t *testing.T) {
 	eventually(t, 10*time.Second, "rejoined and redelivered", func() bool { return f.Stable("g", 1) && calls.Load() >= 2 })
 }
 
+// A handler that honours its context and runs past RebalanceTimeout has that
+// call cancelled; the retry succeeds and the member never leaves the group.
+func TestHandlerTimeoutCancelsCallAndKeepsMembership(t *testing.T) {
+	f := newFake(t, 1, map[string]int32{"orders": 1})
+	produce(f, "orders", 1, 5)
+	var first atomic.Bool
+	col := newCollector()
+	col.hook = func(ctx context.Context, r Record) error {
+		if r.Offset == 0 && first.CompareAndSwap(false, true) {
+			<-ctx.Done() // stuck, but honours ctx
+			return ctx.Err()
+		}
+		return nil
+	}
+	cfg := fastConfig(f, "g", "orders")
+	cfg.SessionTimeout, cfg.RebalanceTimeout = 400*time.Millisecond, 400*time.Millisecond
+	cfg.HeartbeatInterval = 50 * time.Millisecond
+	r := start(t, cfg, col)
+	ev := watch(r)
+	eventually(t, 10*time.Second, "stable", func() bool { return f.Stable("g", 1) })
+	gen := f.Generation("g")
+	eventually(t, 5*time.Second, "handler timeout", func() bool { return ev.has(HandlerTimeout) })
+	eventually(t, 5*time.Second, "all handled after the retry", func() bool { return col.count() == 5 })
+	time.Sleep(2 * cfg.SessionTimeout)
+	if f.Generation("g") != gen || !f.Stable("g", 1) {
+		t.Fatal("a cancelled call must not make the member leave")
+	}
+	select {
+	case <-r.finished:
+		t.Fatalf("Run returned %v", r.err)
+	default:
+	}
+}
+
+// A handler that times out on every try fails like any other: with no
+// OnHandlerError, Run returns its error, which wraps context.DeadlineExceeded.
+func TestHandlerTimeoutRunsOutOfRetries(t *testing.T) {
+	f := newFake(t, 1, map[string]int32{"orders": 1})
+	produce(f, "orders", 1, 3)
+	col := newCollector()
+	col.hook = func(ctx context.Context, r Record) error {
+		if r.Offset == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	cfg := fastConfig(f, "g", "orders")
+	cfg.SessionTimeout, cfg.RebalanceTimeout = 400*time.Millisecond, 400*time.Millisecond
+	cfg.HeartbeatInterval = 50 * time.Millisecond
+	r := start(t, cfg, col)
+	err := r.wait(t, 10*time.Second)
+	var he *HandlerError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &he) || he.Offset != 1 {
+		t.Fatalf("want HandlerError at offset 1 wrapping DeadlineExceeded, got %v", err)
+	}
+	if got := f.Committed("g", "orders", 0); got != 1 {
+		t.Fatalf("committed %d: only record 0 succeeded", got)
+	}
+}
+
 func TestHandlerErrorStopsRunAndSavesCompleted(t *testing.T) {
 	f := newFake(t, 1, map[string]int32{"orders": 1})
 	produce(f, "orders", 1, 10)

@@ -6,7 +6,6 @@ package obs
 
 import (
 	"strconv"
-	"time"
 
 	"github.com/volnyx/kago/internal/kt"
 )
@@ -67,7 +66,6 @@ const (
 	NameRebalance = "kago.rebalances"
 	NameBroker    = "kago.broker.connected"
 	NameCommit    = "kago.commit.duration"
-	NameAge       = "kago.record.age"
 )
 
 // Attribute keys.
@@ -90,7 +88,10 @@ type Instruments struct {
 	Rebalances Counter
 	Broker     Gauge
 	Commit     Histogram
-	Age        Histogram
+
+	// On is false when no Metrics was configured: the worker then does no
+	// per-record timing or recording at all.
+	On bool
 
 	base      Attrs // system, destination, group
 	partition bool
@@ -99,6 +100,7 @@ type Instruments struct {
 
 // New creates every instrument once. A nil m means Nop.
 func New(m Metrics, topic, group string) *Instruments {
+	on := m != nil
 	if m == nil {
 		m = Nop{}
 	}
@@ -111,8 +113,8 @@ func New(m Metrics, topic, group string) *Instruments {
 		Rebalances: m.Counter(NameRebalance, "{rebalance}", "Completed joins (each rebalance round)"),
 		Broker:     m.Gauge(NameBroker, "1", "1 while the read broker is reachable, 0 while not"),
 		Commit:     m.Histogram(NameCommit, "s", "Duration of one offset save"),
-		Age:        m.Histogram(NameAge, "s", "Time from the record's timestamp to its handoff (zero timestamps skipped)"),
 		base:       Attrs{{AttrSystem, "kafka"}, {AttrDestination, topic}, {AttrGroup, group}},
+		On:         on,
 	}
 	if pm, ok := m.(PartitionMetrics); ok {
 		in.partition = pm.PartitionAttr()
@@ -144,11 +146,10 @@ func (in *Instruments) BrokerAttrs(id int32) Attrs {
 // FetchAttrs returns the attributes of a Fetch operation.
 func (in *Instruments) FetchAttrs() Attrs { return in.fetchOp }
 
-// Handed records one record handed to the handler: the consumed counter and,
-// unless the timestamp is zero, its age.
-func (in *Instruments) Handed(r *kt.Record, a Attrs, now time.Time) {
-	in.Consumed.Add(1, a)
-	if !r.Timestamp.IsZero() {
-		in.Age.Record(now.Sub(r.Timestamp).Seconds(), a)
+// Handed counts n records handed to the handler. The worker calls it once per
+// batch, not per record: the only per-record instrument is Process.
+func (in *Instruments) Handed(n int, a Attrs) {
+	if n > 0 {
+		in.Consumed.Add(int64(n), a)
 	}
 }

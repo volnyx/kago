@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/volnyx/kago/internal/cluster"
@@ -131,6 +133,7 @@ type Fetcher struct {
 	order         []kt.TopicPartition
 	throttleUntil time.Time
 	up            bool
+	jobs          []decodeJob // reused by decodeParallel
 
 	final []Partition // set before done closes when stopped
 }
@@ -436,7 +439,19 @@ func (f *Fetcher) process(cc *conn.Conn, resp *wire.FetchResponse, reserved int6
 		f.up = true
 		f.opts.Mailbox.Put(Report{Kind: BrokerUp, Fetcher: f, Broker: f.broker.ID})
 	}
-	var pushed int64
+	// The budget bounds decoded bytes, but the reservation was made in wire
+	// bytes, and compressed batches decode to many times that. Each partition's
+	// decode is therefore capped at what this fetcher holds, topped up from free
+	// budget without waiting; what does not fit stays on the broker.
+	maxBatch := f.opts.MaxBatchBytes
+	if maxBatch <= 0 {
+		maxBatch = wire.DefaultMaxBatchBytes
+	}
+	left := reserved // held budget not yet matched by pushed bytes
+	pushedAny := false
+	jobs := f.decodeParallel(resp, maxBatch, &left) // nil: decode one by one below
+	next := 0
+	defer clear(jobs) // drop the records: the queues own them now
 	var back, reset []kt.TopicPartition
 	var backErr error
 	for _, t := range resp.Topics {
@@ -454,8 +469,21 @@ func (f *Fetcher) process(cc *conn.Conn, resp *wire.FetchResponse, reserved int6
 				if len(pr.Records) == 0 {
 					continue
 				}
-				res, err := wire.DecodeRecords(pr.Records, tp.Topic, tp.Partition, p.Offset,
-					wire.Limits{MaxBatchBytes: f.opts.MaxBatchBytes, MaxRecordBytes: f.opts.Budget.Cap()})
+				var res wire.DecodeResult
+				var err error
+				if next < len(jobs) && jobs[next].tp == tp { // same order and filter as decodeParallel
+					res, err = jobs[next].res, jobs[next].err
+					next++
+				} else {
+					if left < maxBatch {
+						left += f.opts.Budget.TryAcquire(maxBatch - left)
+					}
+					if left <= 0 && pushedAny {
+						continue // no memory left: this partition is fetched again later
+					}
+					res, err = wire.DecodeRecords(pr.Records, tp.Topic, tp.Partition, p.Offset,
+						wire.Limits{MaxBatchBytes: max(left, 1), MaxRecordBytes: f.opts.Budget.Cap()})
+				}
 				if errors.Is(err, wire.ErrRecordTooLarge) {
 					err = fmt.Errorf("kago: %s: a single record is larger than MaxBufferedBytes (%d bytes) and cannot be delivered within it; raise MaxBufferedBytes: %w",
 						tp, f.opts.Budget.Cap(), err)
@@ -465,8 +493,16 @@ func (f *Fetcher) process(cc *conn.Conn, resp *wire.FetchResponse, reserved int6
 					continue
 				}
 				if len(res.Records) > 0 {
-					pushed += res.Retained
+					// Count the bytes before Push: a worker may pop and release
+					// them at once, and a release must never exceed what is held.
+					if res.Retained > left {
+						f.opts.Budget.Force(res.Retained - left)
+						left = 0
+					} else {
+						left -= res.Retained
+					}
 					p.Queue.Push(Batch{Gen: p.Gen, Records: res.Records, Epochs: res.Epochs, Bytes: res.Retained})
+					pushedAny = true
 				}
 				p.Offset = res.Next
 			case wire.ClassOffset:
@@ -482,11 +518,7 @@ func (f *Fetcher) process(cc *conn.Conn, resp *wire.FetchResponse, reserved int6
 			}
 		}
 	}
-	if pushed > reserved {
-		f.opts.Budget.Force(pushed - reserved)
-	} else {
-		f.opts.Budget.Release(reserved - pushed)
-	}
+	f.opts.Budget.Release(left)
 	if len(back) > 0 {
 		f.opts.Mailbox.Put(Report{Kind: HandBack, Fetcher: f, Broker: f.broker.ID, Parts: f.remove(back), Err: backErr})
 	}
@@ -581,4 +613,74 @@ func (f *Fetcher) resolveOffsets(cc *conn.Conn) bool {
 		f.opts.Mailbox.Put(Report{Kind: HandBack, Fetcher: f, Broker: f.broker.ID, Parts: f.remove(back), Err: backErr})
 	}
 	return true
+}
+
+// decodeJob is one partition of a response to decode in parallel.
+type decodeJob struct {
+	tp  kt.TopicPartition
+	set []byte
+	off int64
+	lim wire.Limits
+	res wire.DecodeResult
+	err error
+}
+
+// decodeParallel decodes the partitions of resp that have records, at most
+// GOMAXPROCS at a time, and returns the results in response order (the order
+// and filter of process's loop). It returns nil when fewer than two
+// partitions have records or only one CPU is available: process then decodes
+// them one by one.
+//
+// What the fetcher holds of the budget, topped up from free budget without
+// waiting, is split among the partitions in proportion to their wire bytes,
+// so together they decode no more than it holds (each still delivers at least
+// one record, as a lone decode does).
+func (f *Fetcher) decodeParallel(resp *wire.FetchResponse, maxBatch int64, left *int64) []decodeJob {
+	procs := runtime.GOMAXPROCS(0)
+	if procs < 2 {
+		return nil
+	}
+	jobs := f.jobs[:0]
+	var wireTotal int64
+	for _, t := range resp.Topics {
+		for _, pr := range t.Partitions {
+			tp := kt.TopicPartition{Topic: t.Name, Partition: pr.Partition}
+			p, ok := f.parts[tp]
+			if !ok || pr.ErrorCode.Class() != wire.ClassNone || len(pr.Records) == 0 {
+				continue
+			}
+			jobs = append(jobs, decodeJob{tp: tp, set: pr.Records, off: p.Offset})
+			wireTotal += int64(len(pr.Records))
+		}
+	}
+	f.jobs = jobs
+	if len(jobs) < 2 {
+		clear(jobs)
+		return nil
+	}
+	if need := int64(len(jobs))*maxBatch - *left; need > 0 {
+		*left += f.opts.Budget.TryAcquire(need)
+	}
+	for i := range jobs {
+		share := *left * int64(len(jobs[i].set)) / max(wireTotal, 1)
+		jobs[i].lim = wire.Limits{MaxBatchBytes: min(maxBatch, max(share, 1)), MaxRecordBytes: f.opts.Budget.Cap()}
+	}
+	var nextJob atomic.Int64
+	work := func() {
+		for {
+			i := int(nextJob.Add(1) - 1)
+			if i >= len(jobs) {
+				return
+			}
+			j := &jobs[i]
+			j.res, j.err = wire.DecodeRecords(j.set, j.tp.Topic, j.tp.Partition, j.off, j.lim)
+		}
+	}
+	var wg sync.WaitGroup
+	for range min(procs, len(jobs)) - 1 {
+		wg.Go(work)
+	}
+	work() // the fetcher goroutine decodes too
+	wg.Wait()
+	return jobs
 }

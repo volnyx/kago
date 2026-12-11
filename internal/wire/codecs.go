@@ -18,7 +18,8 @@ const (
 // Codec decompresses one RecordBatch records section as a stream. kago reads
 // the stream record by record and stops at MaxBatchBytes, so a codec never
 // has to inflate a whole batch (and a decompression bomb costs CPU, not
-// memory). Only decompression is needed: kago never produces.
+// memory). Only decompression is needed: kago never produces. NewReader is
+// called concurrently (partitions decode in parallel).
 type Codec interface {
 	NewReader(src []byte) (io.Reader, error)
 }

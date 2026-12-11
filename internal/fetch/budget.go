@@ -72,6 +72,25 @@ func (b *Budget) Acquire(ctx context.Context, n int64) (int64, error) {
 	}
 }
 
+// TryAcquire takes up to n free bytes without waiting and returns how many it
+// took: none while other callers are waiting, so it never overtakes them.
+func (b *Budget) TryAcquire(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.waiters.Len() > 0 {
+		return 0
+	}
+	got := min(n, b.cap-b.used)
+	if got <= 0 {
+		return 0
+	}
+	b.used += got
+	return got
+}
+
 // Release returns n bytes.
 func (b *Budget) Release(n int64) {
 	if n <= 0 {
