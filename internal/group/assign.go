@@ -71,9 +71,7 @@ func IsEager(a Assignor) bool {
 	return ok && e.Eager()
 }
 
-// Range is Kafka's range assignor: per topic, members sorted by ID each get
-// P/M contiguous partitions and the first P mod M get one more. It is the
-// eager fallback.
+// Range is Kafka's range assignor, run eagerly.
 type Range struct{}
 
 func (Range) Name() string { return "range" }
@@ -295,8 +293,8 @@ func dedupe(s []string) []string {
 	return out
 }
 
-// route groups owned partitions by read broker; partitions with no leader are parked.
-// Today the read broker is always the leader; the name leaves room for follower fetching.
+// route groups owned partitions by read broker, parking leaderless ones. The
+// read broker is the leader for now; the name leaves room for KIP-392.
 func route(owned []kt.TopicPartition, snap *cluster.Snapshot) (byBroker map[int32][]kt.TopicPartition, parked []kt.TopicPartition) {
 	byBroker = map[int32][]kt.TopicPartition{}
 	for _, tp := range owned {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Generates a throwaway CA and a broker certificate for the SASL_SSL
-# integration test (make integration-sasl). Output: integration/certs/
+# integration tests (scripts/real-tests.sh sasl). Output: integration/certs/
 # (gitignored). The broker keystore is PKCS12; kago trusts ca.pem.
 set -eu
 dir="$(cd "$(dirname "$0")" && pwd)/certs"

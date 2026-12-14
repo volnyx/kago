@@ -1,7 +1,6 @@
-// Package wire implements the Kafka wire protocol for the 13 APIs kago pins,
-// plus RecordBatch v2. It also carries the flexible-encoding primitives
-// (compact strings, bytes and arrays, tagged fields) that later protocol
-// versions need; the pinned versions do not use them yet.
+// Package wire implements the 13 APIs kago pins and RecordBatch v2. The
+// flexible-encoding primitives are ready for later versions; no pinned version
+// uses them yet.
 package wire
 
 import (
@@ -11,7 +10,7 @@ import (
 	"math"
 )
 
-// Encoder appends big-endian primitives to a byte slice. No reflection, no io.Writer.
+// Encoder appends big-endian primitives to a byte slice.
 type Encoder struct {
 	b []byte
 }
@@ -80,10 +79,8 @@ func (e *Encoder) VarBytes(b []byte) {
 
 // ---------- flexible encoding (KIP-482) ----------
 //
-// Flexible versions length-prefix strings, bytes and arrays with an unsigned
-// varint holding length+1 (0 = null) and end every struct with a tagged-field
-// section. None of kago's pinned versions are flexible; these primitives exist
-// so KIP-848 or fetch sessions are additions, not a codec rewrite.
+// Unused by the pinned versions; here so KIP-848 or fetch sessions are
+// additions, not a codec rewrite.
 
 // Uvarint appends an unsigned varint.
 func (e *Encoder) Uvarint(v uint64) { e.b = binary.AppendUvarint(e.b, v) }
@@ -128,8 +125,7 @@ type TaggedField struct {
 	Data []byte
 }
 
-// Tags writes a tagged-field section. Tags must be in ascending order with no
-// duplicates, as the protocol requires; nil or empty writes an empty section.
+// Tags writes a tagged-field section; tags must be ascending and unique.
 func (e *Encoder) Tags(fields []TaggedField) {
 	e.Uvarint(uint64(len(fields)))
 	for _, f := range fields {
@@ -415,9 +411,8 @@ func (d *Decoder) CompactBytes() []byte {
 // Null returns -1.
 func (d *Decoder) CompactArrayLen(minElem int) int { return d.compactLen(minElem) }
 
-// Tags reads a tagged-field section. Unknown tags are how newer brokers add
-// fields, so callers keep the ones they understand and ignore the rest. Tags
-// out of ascending order, duplicated, or longer than the buffer fail.
+// Tags reads a tagged-field section. Callers keep the tags they know and
+// ignore the rest. Out-of-order, duplicate or overlong tags fail.
 func (d *Decoder) Tags() []TaggedField {
 	count := d.Uvarint() // a plain count, not count+1
 	if d.err != nil || count == 0 {

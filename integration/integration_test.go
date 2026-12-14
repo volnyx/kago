@@ -1,10 +1,8 @@
 //go:build integration
 
-// Package integration runs kago against real Kafka brokers in Docker.
-//
-//	make integration       # single node: TestSingle*
-//	make integration-3     # three brokers: TestThree*
-//	make integration-sasl  # SASL_SSL listener: TestSASL*
+// Package integration runs kago against real Kafka brokers in Docker:
+// TestSingle* on one node, TestThree* on three, TestSASL* on a SASL_SSL
+// listener. scripts/real-tests.sh starts the brokers and runs each suite.
 //
 // Test data comes from the image's kafka-console-producer.sh.
 package integration
@@ -479,17 +477,17 @@ func TestThreeTwoMembersAtLeastOnce(t *testing.T) {
 	eventually(t, 120*time.Second, "consumed set covers produced set", func() bool { return s.covers(all) })
 }
 
-// ---------- SASL_SSL (make integration-sasl) ----------
+// ---------- SASL_SSL (scripts/real-tests.sh sasl) ----------
 
 const secure = "kago-kafka-sasl"
 
 // secureConfig points kago at the SASL_SSL listener with TLS trusting the
-// generated test CA. Skipped unless make integration-sasl set the variables.
+// generated test CA. Skipped unless scripts/real-tests.sh sasl set the variables.
 func secureConfig(t *testing.T, mech kago.SASL) func(*kago.Config) {
 	t.Helper()
 	addr, caFile := os.Getenv("KAGO_SASL_BROKERS"), os.Getenv("KAGO_CA")
 	if addr == "" || caFile == "" {
-		t.Skip("run with make integration-sasl")
+		t.Skip("run with scripts/real-tests.sh sasl")
 	}
 	pem, err := os.ReadFile(caFile)
 	if err != nil {

@@ -8,9 +8,8 @@ import (
 	"github.com/klauspost/compress/gzip"
 )
 
-// gzipCodec decodes gzip batches as a stream with klauspost/compress, which
-// inflates about 1.6 times as fast as the standard library. Readers are pooled:
-// Close returns one.
+// gzipCodec uses klauspost/compress, about 1.6 times as fast as the standard
+// library. Readers are pooled; Close returns one.
 type gzipCodec struct{}
 
 var gzipReaders sync.Pool // *gzip.Reader

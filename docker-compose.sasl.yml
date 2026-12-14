@@ -1,6 +1,5 @@
-# Single-node KRaft broker with a SASL_SSL listener for the real-broker
-# security test:
-#   make integration-sasl
+# Single-node KRaft broker with a SASL_SSL listener for the TestSASL*
+# integration tests (scripts/real-tests.sh sasl).
 # Port 9094 is SASL_SSL (SCRAM-SHA-512 and PLAIN over TLS, certificate from
 # integration/gen-certs.sh). Port 9092 stays PLAINTEXT inside the container
 # for the Kafka CLI tools that create topics, users and test data.

@@ -8,14 +8,13 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// ZstdMaxWindow caps the decode window a Zstd frame may ask for. Kafka
-// producers' default levels use a few MiB; a frame asking for more fails as a
-// corrupt batch instead of allocating it.
+// ZstdMaxWindow caps the decode window a frame may ask for; producers' default
+// levels use a few MiB. A frame asking for more is a corrupt batch.
 const ZstdMaxWindow = 32 << 20
 
-// zstdCodec decodes Zstd batches as a stream. Decoders are expensive to make,
-// so they are pooled: Close returns one. Each decoder runs synchronously
-// (concurrency 1); parallelism comes from decoding partitions in parallel.
+// zstdCodec pools its decoders, which are expensive to make; Close returns
+// one. Each runs synchronously: parallelism comes from decoding partitions in
+// parallel.
 type zstdCodec struct{}
 
 var zstdDecoders sync.Pool // *zstd.Decoder

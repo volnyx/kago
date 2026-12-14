@@ -15,17 +15,17 @@ type Assignment struct {
 }
 
 // membership is how this member joins, stays in, and leaves the group. The
-// manager talks only to this interface, so another rebalance protocol
-// (cooperative revocation, KIP-848) is a new implementation, not a redesign.
+// manager talks only to this interface, so KIP-848 would be a new
+// implementation, not a redesign.
 type membership interface {
 	Join(ctx context.Context) (Assignment, error) // classic: JoinGroup + SyncGroup
 	Heartbeat(ctx context.Context) error          // REBALANCE_IN_PROGRESS -> rejoin
 	Leave(ctx context.Context) error
 }
 
-// classic is the classic group protocol with eager revocation. Its state (the
-// member ID and generation) lives on the Manager: Join runs on the manager
-// goroutine while no heartbeat is running, and Heartbeat only reads it.
+// classic is the classic group protocol, eager or cooperative depending on the
+// assignor. Its state (member ID, generation) lives on the Manager: Join runs on
+// the manager goroutine while no heartbeat runs, and Heartbeat only reads it.
 type classic struct {
 	m *Manager
 }

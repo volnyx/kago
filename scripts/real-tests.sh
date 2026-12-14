@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# kago against real brokers in Docker: the same steps as `make integration-matrix`,
-# plus the unit suite on this machine. Needs Docker and Go 1.26+.
+# kago against real brokers in Docker, plus the unit suite on this machine.
+# Needs Docker and Go 1.26+.
 #
 #   scripts/real-tests.sh              # everything (about 15-25 minutes)
 #   scripts/real-tests.sh 4.0 sasl     # just some steps

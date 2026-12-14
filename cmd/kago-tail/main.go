@@ -1,4 +1,4 @@
-// Command kago-tail prints every record of one or more topics.
+// Command kago-tail prints every record of one topic.
 //
 //	kago-tail -brokers localhost:9092 orders                 # private group, nothing saved, from the beginning
 //	kago-tail -brokers localhost:9092 -group g orders        # join group g: run three and watch partitions move

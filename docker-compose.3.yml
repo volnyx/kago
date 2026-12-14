@@ -1,5 +1,5 @@
-# Three combined broker/controller KRaft nodes for the 3-broker integration tests:
-#   make integration-3
+# Three combined broker/controller KRaft nodes for the TestThree* integration
+# tests (scripts/real-tests.sh 3.9|4.0|4.4).
 x-kafka: &kafka
   image: ${KAFKA_IMAGE:-apache/kafka:4.0.0}
   healthcheck:

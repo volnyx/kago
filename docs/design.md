@@ -2,7 +2,7 @@
 Snapshot of the kago design doc (rev 140, version 96) exported from claude.ai on 2026-12-11.
 The live doc is the source of truth: https://claude.ai/artifact/UhVW59o5aeZ6TognYZ4QZ6
 Two diagrams (architecture layers, group state machine) are placeholders here.
-Do not edit this copy to change the design; see CLAUDE.md.
+Do not edit this copy to change the design.
 -->
 
 # kago — Design Proposal: A Native Go Kafka Consumer

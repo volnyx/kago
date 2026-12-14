@@ -117,9 +117,8 @@ type Conn struct {
 
 var framePool = sync.Pool{New: func() any { b := make([]byte, 0, 4096); return &b }}
 
-// Dial opens a connection and, unless SkipHandshake, runs the handshake: TLS
-// when configured, ApiVersions (every pinned version must be supported), then
-// SASL when configured.
+// Dial opens a connection and, unless SkipHandshake, runs the handshake; every
+// pinned version must be supported.
 func Dial(ctx context.Context, addr string, opts Options) (*Conn, error) {
 	opts.defaults()
 	nc, err := opts.Dial(ctx, "tcp", addr)
@@ -158,10 +157,9 @@ func New(nc net.Conn, addr string, opts Options) *Conn {
 	return c
 }
 
-// clientTLS wraps nc in TLS. The expected server name is the host of the
-// address being dialled, set per broker on every dial: broker addresses come
-// from metadata, so one name for the whole cluster would fail certificate
-// checks on every broker but the seed. An explicit ServerName is kept.
+// clientTLS wraps nc in TLS, expecting the dialled host as server name, per
+// broker: one name for the whole cluster would fail on every broker but the
+// seed. An explicit ServerName is kept.
 func clientTLS(ctx context.Context, nc net.Conn, addr string, opts Options) (net.Conn, error) {
 	cfg := opts.TLS.Clone()
 	if cfg.ServerName == "" {
@@ -211,10 +209,8 @@ func (c *Conn) handshake(ctx context.Context) error {
 	return nil
 }
 
-// authenticate runs one SASL exchange: SaslHandshake names the mechanism, then
-// SaslAuthenticate rounds carry the mechanism's tokens. Any failure is fatal
-// (SASL_AUTHENTICATION_FAILED or UNSUPPORTED_SASL_MECHANISM): retrying with
-// the same credentials cannot succeed.
+// authenticate runs one SASL exchange. Any failure is fatal: retrying with the
+// same credentials cannot succeed.
 func (c *Conn) authenticate(ctx context.Context) error {
 	mech := c.opts.SASL.Mechanism()
 	sess, err := c.opts.SASL.Begin(ctx)

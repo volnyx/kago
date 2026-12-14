@@ -8,9 +8,9 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
-// lz4Codec decodes LZ4 batches in the LZ4 frame format (RecordBatch v2 uses
-// standard frames; the broken framing of message format v0/v1 never reaches
-// kago). Readers are pooled: Close returns one.
+// lz4Codec reads standard LZ4 frames, which is all RecordBatch v2 uses (the
+// broken v0/v1 framing never reaches kago). Readers are pooled; Close returns
+// one.
 type lz4Codec struct{}
 
 var lz4Readers = sync.Pool{New: func() any { return lz4.NewReader(nil) }}

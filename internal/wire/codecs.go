@@ -15,14 +15,10 @@ const (
 	CompressionZstd   int8 = 4
 )
 
-// Codec decompresses one RecordBatch records section as a stream. kago reads
-// the stream record by record and stops at MaxBatchBytes, so a codec never
-// has to inflate a whole batch (and a decompression bomb costs CPU, not
-// memory). Only decompression is needed: kago never produces. NewReader is
-// called concurrently (partitions decode in parallel). When the returned reader
-// is an io.Closer, kago closes it once it is done with the batch, also when it
-// stops mid-stream, so a codec can reuse its decoders; kago never reads it after
-// Close.
+// Codec decompresses a batch's records section as a stream. The decoder stops
+// at MaxBatchBytes, so a decompression bomb costs CPU, not memory. NewReader
+// is called concurrently. A reader that is an io.Closer is closed once its
+// batch is done or abandoned mid-stream, and never read after Close.
 type Codec interface {
 	NewReader(src []byte) (io.Reader, error)
 }
@@ -31,8 +27,7 @@ type Codec interface {
 // define (5-7), or one removed with RegisterCodec(id, nil).
 var ErrUnsupportedCodec = fmt.Errorf("wire: unsupported compression codec")
 
-// The built-in codecs, one per file (codec_gzip.go, codec_snappy.go,
-// codec_lz4.go, codec_zstd.go). RegisterCodec replaces any of them.
+// codecs holds the registered codecs, the built-in ones (codec_*.go) by default.
 var (
 	codecMu sync.RWMutex
 	codecs  = map[int8]Codec{
@@ -63,8 +58,8 @@ func lookupCodec(id int8) (Codec, bool) {
 	return c, ok
 }
 
-// BuiltinCodec returns the codec kago ships for id (tests restore it after
-// replacing it), or nil.
+// BuiltinCodec returns kago's own codec for id, or nil; tests use it to undo
+// RegisterCodec.
 func BuiltinCodec(id int8) Codec {
 	switch id {
 	case CompressionGzip:

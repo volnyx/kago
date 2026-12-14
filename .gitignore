@@ -23,5 +23,7 @@ coverage*
 /bench/results/
 /test-results/
 
-# Local discussion notes (status, open decisions); never pushed
+# Local working records (status, decisions, deviations, conformance) and
+# Claude's project instructions; never pushed
 /.notes/
+/CLAUDE.md

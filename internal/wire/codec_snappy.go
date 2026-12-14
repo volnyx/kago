@@ -10,23 +10,22 @@ import (
 	"github.com/klauspost/compress/snappy"
 )
 
-// snappyCodec decodes Snappy batches in Kafka's xerial framing (the Java
-// producer's: a 16-byte header, then blocks each prefixed with a 4-byte
-// big-endian length) or as one raw Snappy block (librdkafka's). Xerial blocks
-// are decoded one at a time; a raw block is decoded whole on the first Read.
-// Snappy cannot expand data more than about 21 times, so a declared length
-// beyond that is corrupt and is refused before anything is allocated.
+// snappyCodec reads the Java producer's xerial framing (a 16-byte header, then
+// blocks with a 4-byte big-endian length) or one raw block (librdkafka's).
+// Snappy cannot stream within a block, so each is decoded whole, one at a
+// time. A declared length beyond what Snappy can produce is refused before
+// anything is allocated.
 type snappyCodec struct{}
 
 var xerialMagic = []byte{0x82, 'S', 'N', 'A', 'P', 'P', 'Y', 0}
 
-// snappyMaxRatio bounds decoded/encoded size: a 3-byte copy op yields at most
-// 64 bytes.
+// snappyMaxRatio bounds decoded/encoded size: a 3-byte copy yields at most 64
+// bytes.
 const snappyMaxRatio = 22
 
 var errSnappyLength = errors.New("snappy: decoded length out of range")
 
-var snappyBufs sync.Pool // *[]byte, decode buffers
+var snappyBufs sync.Pool // *[]byte
 
 func (snappyCodec) NewReader(src []byte) (io.Reader, error) {
 	s := &snappyStream{src: src, open: true}
@@ -90,8 +89,7 @@ func (s *snappyStream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// Close returns the decode buffer to the pool. It is safe to call more than
-// once.
+// Close returns the decode buffer to the pool. It is safe to call more than once.
 func (s *snappyStream) Close() error {
 	if s.open {
 		s.open, s.src, s.out = false, nil, nil

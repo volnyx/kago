@@ -26,9 +26,7 @@ type Options struct {
 	GroupID  string
 	Topics   []string
 	Assignor Assignor // default CooperativeSticky; Range runs the eager protocol
-	// InstanceID turns on static membership (KIP-345): a restart that rejoins
-	// within SessionTimeout keeps its partitions without a rebalance, and
-	// shutdown does not send LeaveGroup. Empty = dynamic membership.
+	// InstanceID turns on static membership (KIP-345); "" means dynamic.
 	InstanceID string
 
 	SessionTimeout    time.Duration
@@ -605,10 +603,8 @@ func (m *Manager) leaderAssign(ctx context.Context, members []wire.JoinGroupMemb
 }
 
 // partitionCounts returns the partition count of every topic any member
-// subscribes to. The cluster snapshot only covers this member's own topics, so
-// the leader looks up the rest with one Metadata request; without that, a
-// group whose members subscribe to different topics would leave partitions
-// unassigned.
+// subscribes to. The snapshot covers only this member's topic, so the leader
+// looks up the rest with one Metadata request.
 func (m *Manager) partitionCounts(ctx context.Context, topics map[string]bool) map[string]int32 {
 	out := map[string]int32{}
 	var missing []string
@@ -1260,10 +1256,8 @@ func (m *Manager) revoke(ctx context.Context, rj *errRejoin) error {
 	return nil
 }
 
-// leave sends LeaveGroup. On a clean shutdown a static member does not leave:
-// its slot (and assignment) waits SessionTimeout for the restarted process,
-// which is the point of static membership. A stuck handler still leaves
-// (force), so its partitions move.
+// leave sends LeaveGroup. A static member skips it on a clean shutdown, but
+// still leaves when forced by a stuck handler, so its partitions move.
 func (m *Manager) leave(ctx context.Context, force bool) {
 	if m.memberID == "" {
 		return

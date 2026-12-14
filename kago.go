@@ -1,6 +1,5 @@
-// Package kago is a Kafka consumer-group client written against the Go
-// standard library. It joins a group, receives partitions, fetches records and
-// saves offsets, with at-least-once delivery by default.
+// Package kago is a native Kafka consumer-group client: one Consumer reads one
+// topic, with at-least-once delivery by default.
 //
 //	c, err := kago.New(kago.Config{
 //		Brokers: []string{"kafka:9092"},
@@ -62,7 +61,7 @@ type Record struct {
 	Topic         string
 	Partition     int32
 	Offset        int64
-	Key           []byte // aliases the fetch buffer
+	Key           []byte
 	Value         []byte
 	Headers       []Header
 	Timestamp     time.Time     // zero when the producer set none
@@ -247,28 +246,23 @@ var (
 	ErrFencedInstanceID   = &Error{Code: int16(wire.FencedInstanceID), Name: wire.FencedInstanceID.String()}
 )
 
-// ErrUnsupportedCodec is wrapped by Run's error when a batch uses a
-// compression codec ID Kafka does not define, or one removed with
-// RegisterCodec(id, nil). All four Kafka codecs are built in.
+// ErrUnsupportedCodec is wrapped by Run's error when a batch uses a codec ID
+// Kafka does not define, or one removed with RegisterCodec(id, nil).
 var ErrUnsupportedCodec = wire.ErrUnsupportedCodec
 
 // ErrUnavailable is returned by Run once nothing could be fetched for MaxUnavailable.
 var ErrUnavailable = kt.ErrUnavailable
 
-// Codec decompresses one RecordBatch records section as a stream: kago reads
-// it record by record and never inflates a whole batch. All four Kafka codecs
-// are built in, so nothing needs registering: gzip, Snappy (xerial framing or a
-// raw block) and Zstd through klauspost/compress, LZ4 frames through
-// pierrec/lz4. RegisterCodec replaces one, for example to wrap it with
-// instrumentation.
+// Codec decompresses a batch's records section as a stream, which kago reads
+// record by record. All four Kafka codecs are built in; RegisterCodec replaces
+// one, for example to add instrumentation.
 //
-// NewReader is called from several goroutines at once and must be safe for
-// that. When the returned reader is an io.Closer, kago closes it once it is
-// done with the batch, also when it stops mid-stream at MaxBatchBytes, so a
-// codec can reuse its decoders; kago never reads it after Close.
+// NewReader must be safe for concurrent use. If the reader is an io.Closer,
+// kago closes it when done with the batch, also when it stops mid-stream at
+// MaxBatchBytes, and never reads it afterwards.
 type Codec = wire.Codec
 
-// Kafka compression codec IDs, for RegisterCodec.
+// Codec IDs for RegisterCodec.
 const (
 	CodecGzip   int8 = wire.CompressionGzip
 	CodecSnappy int8 = wire.CompressionSnappy
@@ -326,14 +320,13 @@ func (m CommitMode) String() string {
 	return fmt.Sprintf("CommitMode(%d)", int(m))
 }
 
-// Metrics creates kago's instruments; nil Config.Metrics means no metrics and
-// no per-record cost. Names follow OpenTelemetry's
-// messaging conventions (messaging.client.consumed.messages,
-// messaging.process.duration, messaging.client.operation.duration) with
-// kago.* internals (kago.consumer.lag, kago.buffer.bytes, kago.rebalances,
-// kago.broker.connected, kago.commit.duration). With an adapter set, the
-// only per-record instrument is messaging.process.duration (handler time);
-// counts are added once per batch.
+// Metrics creates kago's instruments; a nil Config.Metrics costs nothing.
+// Names follow OpenTelemetry's messaging conventions
+// (messaging.client.consumed.messages, messaging.process.duration,
+// messaging.client.operation.duration) plus kago.consumer.lag,
+// kago.buffer.bytes, kago.rebalances, kago.broker.connected and
+// kago.commit.duration. Only messaging.process.duration (handler time) is
+// recorded per record; counts are added per batch.
 type Metrics = obs.Metrics
 
 // Counter adds to a monotonic sum.
@@ -360,16 +353,15 @@ type partitionMetrics struct{ Metrics }
 
 func (partitionMetrics) PartitionAttr() bool { return true }
 
-// Config configures a Consumer. Only Brokers, GroupID and Topic are
-// required; zero values mean the defaults shown. Every boolean is phrased so
-// that false is the safe choice.
+// Config configures a Consumer. Only Brokers, GroupID and Topic are required;
+// zero values mean the defaults shown, and false is always the safe choice.
 type Config struct {
 	// Required.
 	Brokers []string // bootstrap "host:port"; prefer a stable DNS name
 	GroupID string
 	Topic   string // exactly one topic
 
-	// Optional: zero values mean the defaults shown.
+	// Optional.
 	ClientID    string      // "kago"
 	TLS         *tls.Config // nil = plaintext
 	SASL        SASL        // nil = no authentication
@@ -420,7 +412,7 @@ func assignor(a Assignor) group.Assignor {
 	return assignorAdapter{a}
 }
 
-// shutdownTimeout picks Config.ShutdownTimeout, then a test override, then 20 s.
+// shutdownTimeout is Config.ShutdownTimeout, else the test override, else 20s.
 func shutdownTimeout(cfg Config, t tuning) time.Duration {
 	switch {
 	case cfg.ShutdownTimeout > 0:
@@ -439,26 +431,22 @@ type GroupMember struct {
 	Owned      []TopicPartition // what the member owns as it joins, for sticky and cooperative assignors
 }
 
-// Assignor plans which member gets which partitions; the group leader runs
-// it at every rebalance. Name is the protocol name sent to the broker, so
-// every member of a group must use an assignor with the same name. Assign
-// receives each subscribed topic's partition count and returns each member's
-// partitions. A plan that assigns a partition twice, to an unsubscribed
-// member, or that does not exist is rejected and the built-in
-// cooperative-sticky plan is used for that generation.
+// Assignor plans which member gets which partitions; the group leader runs it
+// at every rebalance. Name is the protocol name, so every member of a group
+// must use the same one. Assign gets each subscribed topic's partition count.
+// A plan that assigns a partition twice, to a member not subscribed to it, or
+// that does not exist, is replaced by cooperative-sticky for that generation.
 //
-// Every assignor except Range runs under the cooperative protocol: a
-// partition the plan moves away from its current owner is withheld until
-// that owner has revoked it, then handed over in a second short round. So a
-// custom assignor never causes double processing, whatever it returns.
+// Every assignor except Range runs cooperatively: a partition that moves is
+// withheld until its owner has revoked it, then handed over in a second short
+// round, so no plan can cause double processing.
 type Assignor interface {
 	Name() string
 	Assign(members []GroupMember, partitions map[string]int32) map[string][]TopicPartition
 }
 
-// Range returns Kafka's eager range assignor: every member gives up all its
-// partitions on each rebalance. Use it for groups that cannot rebalance
-// cooperatively, for example while migrating from eager Java consumers.
+// Range returns the eager range assignor, for groups that cannot rebalance
+// cooperatively, such as during a migration from eager Java consumers.
 func Range() Assignor { return rangeAssignor{} }
 
 type rangeAssignor struct{}
@@ -655,12 +643,12 @@ func (c *Consumer) Health() Health { return c.tracker.Health() }
 // dropped events are counted and reported with an EventsDropped event.
 func (c *Consumer) Events() <-chan Event { return c.tracker.Events() }
 
-// Run joins the group and processes records until ctx is cancelled (it then
-// drains in-flight handlers, saves offsets, leaves the group and returns nil)
-// or a terminal error occurs: a handler's error once its retries ran out and
-// OnHandlerError did not drop it (a *HandlerError), a fatal Kafka error
-// (*Error, including authentication and authorization), or ErrUnavailable. Transient errors never reach Run;
-// they show in Health and Events. Run may be called once.
+// Run joins the group and processes records until ctx is cancelled, then
+// drains in-flight handlers, saves offsets, leaves the group and returns nil.
+// It returns early only on a terminal error: a *HandlerError (retries used up
+// and not dropped by OnHandlerError), a fatal *Error (including
+// authentication and authorization), or ErrUnavailable. Transient errors show
+// in Health and Events instead. Run may be called once.
 func (c *Consumer) Run(ctx context.Context) error {
 	if !c.started.CompareAndSwap(false, true) {
 		return errors.New("kago: Run called more than once")
@@ -670,9 +658,9 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if cfg.StartOffset == Latest {
 		reset = wire.TimestampLatest
 	}
-	copts := conn.Options{ClientID: cfg.ClientID, RequestTimeout: c.tune.requestTimeout, TLS: cfg.TLS, SASL: cfg.SASL}
+	connOpts := conn.Options{ClientID: cfg.ClientID, RequestTimeout: c.tune.requestTimeout, TLS: cfg.TLS, SASL: cfg.SASL}
 	if cfg.Dial != nil {
-		copts.Dial = cfg.Dial
+		connOpts.Dial = cfg.Dial
 	}
 	var onErr func(ctx context.Context, r kt.Record, err error) error
 	if cfg.OnHandlerError != nil {
@@ -686,7 +674,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		cfg.Logger.Warn("kago: config: " + w)
 	}
 	cl := cluster.New(cluster.Options{
-		Seeds: cfg.Brokers, Topics: []string{cfg.Topic}, Conn: copts, MaxAge: c.tune.metadataMaxAge,
+		Seeds: cfg.Brokers, Topics: []string{cfg.Topic}, Conn: connOpts, MaxAge: c.tune.metadataMaxAge,
 		BackoffMin: c.tune.backoffMin, BackoffMax: c.tune.backoffMax, Logger: cfg.Logger,
 		OnUnreachable: func(id int32, addr string, err error) {
 			e := fmt.Errorf("kago: bootstrap worked, but broker %d advertises %s, which this client cannot reach (%v); check the broker's advertised.listeners", id, addr, err)
@@ -702,7 +690,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		SessionTimeout: cfg.SessionTimeout, RebalanceTimeout: cfg.RebalanceTimeout, HeartbeatInterval: cfg.HeartbeatInterval,
 		CommitInterval: cfg.CommitInterval, MaxUnavailable: cfg.MaxUnavailable, ResetTimestamp: reset, SkipRevokeCommit: cfg.SkipRevokeCommit,
 		Store: cfg.Offsets, OnAssigned: cfg.OnAssigned, OnRevoked: cfg.OnRevoked,
-		Conn: copts,
+		Conn: connOpts,
 		Fetch: fetch.Options{
 			MaxWait: cfg.FetchMaxWait, MinBytes: cfg.FetchMinBytes, MaxBytes: cfg.FetchMaxBytes, PartitionMaxBytes: cfg.PartitionMaxBytes,
 			PerPartitionCap: cfg.MaxBufferedPerPartition, MaxBatchBytes: cfg.MaxBatchBytes, ResetTimestamp: reset, Budget: budget, Logger: cfg.Logger,

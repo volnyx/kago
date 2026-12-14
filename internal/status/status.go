@@ -54,8 +54,8 @@ func (t *Tracker) logf(level slog.Level, msg string, args ...any) {
 }
 
 // SetMissingTopics records subscribed topics that do not exist. A newly
-// missing topic emits TopicMissing; missing topics make the state Degraded,
-// never Unavailable, since the rest of the subscription keeps flowing.
+// missing topic emits TopicMissing and makes the state Degraded, not
+// Unavailable: it is not an outage.
 func (t *Tracker) SetMissingTopics(topics []string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

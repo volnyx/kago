@@ -7,9 +7,10 @@
 //
 //	bench -client kago -brokers kafka:9092 -topic t -group g -records 1000000
 //	bench summarize ./results/<run>
+//	bench produce-golden BROKERS TOPIC CODEC N   # thirdparty build only
 //
-// Third-party clients are compiled only with -tags thirdparty (see Dockerfile),
-// so the harness and the kago client also build without network access.
+// Third-party clients are compiled only with -tags thirdparty (see
+// Dockerfile), so the harness and the kago client build without their modules.
 package main
 
 import (

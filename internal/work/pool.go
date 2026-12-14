@@ -26,9 +26,9 @@ import (
 // Handler processes one record.
 type Handler func(ctx context.Context, r kt.Record) error
 
-// CommitPoint tracks which offset of a partition is safe to save. Model A
-// (one worker per partition) completes records in order, so the point is
-// last finished + 1; a future per-key mode could swap in an out-of-order tracker.
+// CommitPoint tracks which offset of a partition is safe to save. One worker
+// per partition finishes records in order, so the point is last finished + 1;
+// a per-key mode would need an out-of-order tracker.
 type CommitPoint interface {
 	Done(offset int64, leaderEpoch int32)
 	Next() int64  // -1 = nothing known yet
@@ -96,7 +96,7 @@ type Options struct {
 	IsFatal    func(error) bool
 	BackoffMin time.Duration
 	BackoffMax time.Duration
-	// Metrics records consumed records, handler durations and record age.
+	// Metrics records consumed records and handler durations.
 	Metrics *obs.Instruments
 }
 
@@ -304,12 +304,9 @@ func (p *Pool) worker() {
 }
 
 // process runs one turn on a partition: up to Quantum records or QuantumTime
-// when workers are shared, or until the queue is empty when every partition
-// has its own worker. Without metrics it reads the clock only for the quantum
-// (every 8 records); with metrics, once per record: a record's end time is
-// the next record's start, read again after a batch change or a save. The
-// handler-time histogram is the only per-record instrument; the consumed
-// counter is updated once per batch.
+// when workers are shared, else until the queue is empty. Without metrics the
+// clock is read every 8 records, for the quantum; with metrics once per
+// record, each record's end time being the next one's start.
 func (p *Pool) process(ps *pstate) {
 	timed := p.opts.Metrics.On
 	handed := 0 // records handed since the consumed counter was last updated
@@ -472,12 +469,10 @@ func (p *Pool) saveNow(ps *pstate, next int64, epoch int32) bool {
 	}
 }
 
-// handle runs one record under the retry policy: up to RetryAttempts retries,
-// waiting Backoff(n) before retry n, every failed try logged at warning level.
-// When the retries run out, OnHandlerError decides. It returns nil when the
-// record is done (handled, or dropped by the hook). Waits end at once when the
-// partition is revoked or the pool closes; the liveness clock covers each
-// Handle call, not the waits between them.
+// handle runs one record under the retry policy, logging every failed try,
+// and returns nil once it is handled or dropped by OnHandlerError. Backoff
+// waits end when the partition is revoked or the pool closes; the liveness
+// clock times Handle calls only, not the waits.
 func (p *Pool) handle(ps *pstate, rec *kt.Record) error {
 	err := p.call(ps, rec)
 	for try := 1; err != nil && !p.opts.AtMostOnce; try++ {

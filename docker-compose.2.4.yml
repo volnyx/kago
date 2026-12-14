@@ -1,6 +1,5 @@
 # Kafka 2.4, kago's floor (Fetch v11 needs KIP-392 from 2.4), for the
-# single-broker integration tests:
-#   make integration-2.4
+# single-broker integration tests (scripts/real-tests.sh 2.4).
 # The Apache images start at 3.7, so this uses Confluent Platform 5.4.10, which
 # ships Apache Kafka 2.4.1 with ZooKeeper. Its tools live in /usr/bin without
 # a .sh suffix (the tests set KAGO_LEGACY_TOOLS=1).

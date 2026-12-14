@@ -152,14 +152,11 @@ func (s *streamSource) body(n int64) ([]byte, error) {
 // offsetDelta can take: one byte and two 10-byte varints.
 const recordPrefix = 21
 
-// DecodeRecords decodes a Fetch record set for one partition. It returns the
-// records at or after fetchOffset and the next fetch position, and stops
-// quietly at a partial trailing batch. Compressed batches are decompressed as
-// a stream, record by record: decoding stops at a record boundary once
-// lim.MaxBatchBytes of records are held (Truncated, Next = the first record
-// not delivered), and records below fetchOffset are read and discarded. CRC or
-// framing failures return a *kt.Error with CORRUPT_MESSAGE; an unregistered
-// codec wraps ErrUnsupportedCodec; one record over lim.MaxRecordBytes wraps
+// DecodeRecords returns the records at or after fetchOffset and the next fetch
+// position; a partial trailing batch ends the set quietly. Compressed batches
+// are streamed: records below fetchOffset are discarded unkept, and decoding
+// stops at a record boundary once lim.MaxBatchBytes are held (Truncated).
+// Errors: CORRUPT_MESSAGE for CRC or framing, ErrUnsupportedCodec,
 // ErrRecordTooLarge.
 func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64, lim Limits) (DecodeResult, error) {
 	maxBatch := lim.MaxBatchBytes
@@ -181,19 +178,18 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 	var held int64 // record bytes delivered by this call
 	// One stream state for all compressed batches of this call: they share the
 	// arena (a small batch does not pin a whole chunk) and the bufio reader.
-	var ss streamSource
-	var counted int64 // ss.retained already added to res.Retained
-	// The codec reader of the batch being decoded. It is closed when its batch
-	// ends, decoding stops early or an error returns, so a codec can reuse
-	// its decoders.
-	var open io.Reader
-	closeOpen := func() {
-		if c, ok := open.(io.Closer); ok {
+	var streamState streamSource
+	var counted int64 // streamState.retained already added to res.Retained
+	// The current batch's codec reader, closed when the batch ends, decoding
+	// stops early or an error returns.
+	var codecReader io.Reader
+	closeCodecReader := func() {
+		if c, ok := codecReader.(io.Closer); ok {
 			c.Close()
 		}
-		open = nil
+		codecReader = nil
 	}
-	defer closeOpen()
+	defer closeCodecReader()
 	for len(set) >= 12 {
 		base := int64(binary.BigEndian.Uint64(set[0:8]))
 		blen := int32(binary.BigEndian.Uint32(set[batchLenOffset:12]))
@@ -246,21 +242,21 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			if !ok {
 				return res, fmt.Errorf("%w %d", ErrUnsupportedCodec, c)
 			}
-			closeOpen()
+			closeCodecReader()
 			r, err := codec.NewReader(data)
-			open = r
+			codecReader = r
 			if errors.Is(err, ErrUnsupportedCodec) {
 				return res, err
 			}
 			if err != nil {
 				return res, ErrCorrupt(fmt.Sprintf("decompress codec %d: %v", c, err))
 			}
-			if ss.r == nil {
-				ss.r = bufio.NewReaderSize(r, 32<<10)
+			if streamState.r == nil {
+				streamState.r = bufio.NewReaderSize(r, 32<<10)
 			} else {
-				ss.r.Reset(r)
+				streamState.r.Reset(r)
 			}
-			stream = &ss
+			stream = &streamState
 			src = stream
 		} else {
 			if int64(count) > int64(len(data))/minRecordLength+1 {
@@ -299,8 +295,8 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			holding := held
 			newChunk := false
 			if stream != nil {
-				holding = max(held, res.Retained+ss.retained-counted)
-				newChunk = int64(cap(ss.arena)-len(ss.arena)) < l
+				holding = max(held, res.Retained+streamState.retained-counted)
+				newChunk = int64(cap(streamState.arena)-len(streamState.arena)) < l
 			}
 			if held > 0 && (held+l > maxBatch || newChunk && holding+l > maxBatch) {
 				res.Next = max(res.Next, off)
@@ -311,7 +307,7 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			if l > maxRecord {
 				return res, fmt.Errorf("%w: %s-%d offset %d is %d bytes, limit %d", ErrRecordTooLarge, topic, partition, off, l, maxRecord)
 			}
-			ss.room = maxBatch - holding
+			streamState.room = maxBatch - holding
 			body, err := src.body(l)
 			if err != nil {
 				return res, ErrCorrupt("record body")
@@ -358,9 +354,9 @@ func DecodeRecords(set []byte, topic string, partition int32, fetchOffset int64,
 			kept++
 		}
 		if stream != nil {
-			res.Retained += ss.retained - counted
-			counted = ss.retained
-			closeOpen()
+			res.Retained += streamState.retained - counted
+			counted = streamState.retained
+			closeCodecReader()
 		} else if kept > 0 {
 			res.Retained += int64(len(batch)) // records alias the fetch buffer
 		}
@@ -392,8 +388,8 @@ type BatchSpec struct {
 	LogAppendTime   bool  // timestamp type LogAppendTime (attribute bit 3)
 	LastOffsetDelta int32 // 0 = max record OffsetDelta
 	Records         []BatchRecord
-	// Compress encodes the records section; nil means the standard library's
-	// gzip for CompressionGzip (tests stamp any codec ID with it).
+	// Compress encodes the records section; nil gzips with the standard
+	// library when Compression is CompressionGzip.
 	Compress func([]byte) []byte
 }
 
@@ -467,8 +463,7 @@ func AppendBatch(dst []byte, s BatchSpec) []byte {
 // ---------- consumer protocol (subscription v1 / assignment v0) ----------
 
 // Subscription is the "consumer" protocol metadata a member sends in
-// JoinGroup. Version 1 adds the partitions the member owns, which
-// cooperative rebalancing needs.
+// JoinGroup (v1, with owned partitions).
 type Subscription struct {
 	Version  int16
 	Topics   []string
@@ -576,9 +571,9 @@ func DecodeAssignment(b []byte) (Assignment, error) {
 	return a, d.Err()
 }
 
-// countRecords sums the record counts of the complete batches in set, capped
-// so a corrupt header cannot force a huge allocation. (Compressed batches can
-// hold more records than their bytes suggest, so the cap is a fixed one.)
+// countRecords sums the record counts of the complete batches in set, under a
+// fixed cap: headers are untrusted, and compressed batches can hold more
+// records than their bytes suggest.
 func countRecords(set []byte) int {
 	total, limit := 0, 1<<20
 	for len(set) >= batchHeaderLen {
