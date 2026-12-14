@@ -432,7 +432,11 @@ func TestOffsetStoreSavesOnRevokeAndShutdownWithGenerationFencing(t *testing.T) 
 	if len(first.offsets) != 1 || (first.offsets[o0] != 10 && first.offsets[o1] != 10) {
 		t.Fatalf("revoke save %v", first.offsets)
 	}
-	eventually(t, 10*time.Second, "rebalanced", func() bool { return f.Stable("g", 2) })
+	// Stable alone also holds between the two cooperative rounds; wait for the
+	// handover generation.
+	eventually(t, 10*time.Second, "handover", func() bool {
+		return f.Stable("g", 2) && f.Generation("g") > first.gen.ID
+	})
 	produce(f, "orders", 2, 1)
 	eventually(t, 5*time.Second, "new records", func() bool { return col.has("orders", 0, 10) || col.has("orders", 1, 10) })
 	before := store.nSaves()
